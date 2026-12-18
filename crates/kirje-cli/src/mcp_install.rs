@@ -437,14 +437,14 @@ impl ClientEnvironment<'_> {
                 .clone()
                 .unwrap_or_else(|| self.home.join(".codex"))
                 .join("config.toml"),
-            McpClient::Cursor => self.home.join(".cursor/mcp.json"),
+            McpClient::Cursor => self.home.join(".cursor").join("mcp.json"),
             McpClient::Zed => {
                 if cfg!(target_os = "macos") {
                     self.home.join(".config/zed/settings.json")
                 } else if cfg!(windows) {
                     self.config_dir.join("Zed/settings.json")
                 } else {
-                    self.config_dir.join("zed/settings.json")
+                    self.config_dir.join("zed").join("settings.json")
                 }
             }
             McpClient::Cline => {
@@ -2014,7 +2014,7 @@ mod tests {
         let mut env = environment(home.path(), &cli);
         env.codex_home = Some(home.path().join("codex-home"));
         std::fs::create_dir_all(home.path().join("codex-home")).unwrap();
-        let path = home.path().join("codex-home/config.toml");
+        let path = home.path().join("codex-home").join("config.toml");
         let original = "# Codex settings\nmodel = \"gpt\" # inline note\n\n[mcp_servers.other]\ncommand = \"other\"\nargs = []\n\n[mcp_servers.other.env]\nKEY = \"value\"\n";
         std::fs::write(&path, original).unwrap();
 
