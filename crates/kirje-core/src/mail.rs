@@ -738,6 +738,11 @@ pub enum MailErrorCode {
     StoreMigration,
     SendPlanNotFound,
     SendPlanState,
+    ClientConfigRead,
+    ClientConfigWrite,
+    ClientConfigInvalid,
+    ClientConfigConflict,
+    ClientCliFailed,
     Internal,
 }
 
@@ -899,6 +904,11 @@ const fn serde_variant_name(code: MailErrorCode) -> &'static str {
         MailErrorCode::StoreMigration => "store_migration",
         MailErrorCode::SendPlanNotFound => "send_plan_not_found",
         MailErrorCode::SendPlanState => "send_plan_state",
+        MailErrorCode::ClientConfigRead => "client_config_read",
+        MailErrorCode::ClientConfigWrite => "client_config_write",
+        MailErrorCode::ClientConfigInvalid => "client_config_invalid",
+        MailErrorCode::ClientConfigConflict => "client_config_conflict",
+        MailErrorCode::ClientCliFailed => "client_cli_failed",
         MailErrorCode::Internal => "internal",
     }
 }

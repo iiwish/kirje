@@ -111,16 +111,23 @@ kirje account check personal --pretty
 
 ### 3. 一键接入主流 AI 客户端
 
-告别手动翻找 JSON 配置文件，一条命令自动配置 Claude Desktop、Cursor、Zed 与 Cline：
+不用手动改配置文件。Kirje 支持 Claude Desktop、Claude Code、Codex、Cursor、Zed
+和 Cline。每条命令默认只预览，加 `--apply` 才写入：
 
 ```bash
-# 为指定客户端注入 MCP 配置
-kirje mcp install --client claude-desktop
-kirje mcp install --client cursor
+# 先预览，再写入
+kirje mcp install --client claude-code
+kirje mcp install --client claude-code --apply
 
-# 或者一次性扫描并配置全部主流客户端（可加 --dry-run 预览）
-kirje mcp install --client all
+# 对检测到的全部客户端预览或写入
+kirje mcp install --client all --apply
+
+# 移除 kirje 配置项
+kirje mcp uninstall --client codex --apply
 ```
+
+JSONC 和 TOML 文件里的注释与格式会保留；解析失败的文件不会被改写；写入前把原文件
+存为 `<文件名>.kirje.bak`，再原子替换。Claude Code 通过 `claude mcp` 命令修改。
 
 ---
 

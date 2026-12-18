@@ -28,6 +28,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 directories = "6.0"
 fs4 = "=1.1.0"
 getrandom = "=0.4.3"
+jsonc-parser = { version = "0.34", features = ["cst", "serde", "serde_json"] }
 io-imap = { version = "0.6", default-features = false, features = ["client", "rustls-ring"] }
 io-sasl = { version = "0.1", default-features = false }
 kirje-core = { path = "crates/kirje-core" }
@@ -53,6 +54,7 @@ tempfile = "3.23"
 tokio = { version = "1.0", features = ["io-std", "macros", "rt-multi-thread"] }
 thiserror = "2.0"
 toml = "1.1"
+toml_edit = "0.25"
 url = "2.5"
 uuid = { version = "1.18", features = ["serde", "v4"] }
 
