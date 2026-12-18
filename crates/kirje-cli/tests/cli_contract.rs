@@ -452,6 +452,8 @@ fn schema_command_matches_stable_contract_golden() {
     assert!(names.contains(&"draft create|show|list|update|discard"));
     assert!(names.contains(&"operation plan|show|list|audit"));
     assert!(names.contains(&"operation approve|apply"));
+    assert!(names.contains(&"send request-approval <plan-id>"));
+    assert!(names.contains(&"operation request-approval <operation-id>"));
     assert!(names.contains(&"policy show|set|enable <account>"));
     assert!(names.contains(&"mcp serve"));
 
@@ -573,7 +575,10 @@ fn tightening_policy_needs_no_terminal() {
         .expect("policy set");
     assert!(narrowed.status.success(), "{narrowed:?}");
     let shown = policy_show(&common);
-    assert_eq!(shown["data"]["allowed_operations"], serde_json::json!(["set_read"]));
+    assert_eq!(
+        shown["data"]["allowed_operations"],
+        serde_json::json!(["set_read"])
+    );
 
     std::fs::write(
         &policy,

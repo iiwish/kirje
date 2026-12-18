@@ -90,7 +90,10 @@ fn disabled_remote_write_never_widens_regardless_of_other_fields() {
 #[test]
 fn human_presence_and_approval_surface_codes_are_stable_and_not_retryable() {
     for (code, name) in [
-        (MailErrorCode::HumanPresenceRequired, "human_presence_required"),
+        (
+            MailErrorCode::HumanPresenceRequired,
+            "human_presence_required",
+        ),
         (
             MailErrorCode::ApprovalSurfaceUnavailable,
             "approval_surface_unavailable",

@@ -95,9 +95,7 @@ impl AccountPolicy {
         let recipients_widen = restriction_widens(
             &self.recipient_allowlist,
             &current.recipient_allowlist,
-            |candidate, existing| {
-                candidate.trim().eq_ignore_ascii_case(existing.trim())
-            },
+            |candidate, existing| candidate.trim().eq_ignore_ascii_case(existing.trim()),
         );
         let mailboxes_widen = restriction_widens(
             &self.mailbox_allowlist,
@@ -253,11 +251,7 @@ impl AccountPolicy {
 /// An empty restriction set means "unrestricted". A candidate set widens the
 /// current one when it lifts the restriction or adds an item not already
 /// permitted.
-fn restriction_widens<T>(
-    candidate: &[T],
-    current: &[T],
-    same: impl Fn(&T, &T) -> bool,
-) -> bool {
+fn restriction_widens<T>(candidate: &[T], current: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     if current.is_empty() {
         return false;
     }

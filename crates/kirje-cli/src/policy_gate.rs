@@ -24,9 +24,8 @@ pub fn confirm_policy_change(
     }
     require_human_presence(terminal, "widening an account policy")?;
     let render = |policy: &AccountPolicy| {
-        serde_json::to_string_pretty(policy).map_err(|_| {
-            MailError::new(MailErrorCode::Internal, "cannot render policy", false)
-        })
+        serde_json::to_string_pretty(policy)
+            .map_err(|_| MailError::new(MailErrorCode::Internal, "cannot render policy", false))
     };
     terminal.show(&format!(
         "This change grants agents more remote-write permission for account '{}'.\nCurrent policy:\n{}\nNew policy:\n{}",

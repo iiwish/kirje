@@ -48,10 +48,7 @@ impl HumanTerminal for SystemTerminal {
 /// # Errors
 ///
 /// Returns [`MailErrorCode::HumanPresenceRequired`] outside an interactive terminal.
-pub fn require_human_presence(
-    terminal: &dyn HumanTerminal,
-    action: &str,
-) -> Result<(), MailError> {
+pub fn require_human_presence(terminal: &dyn HumanTerminal, action: &str) -> Result<(), MailError> {
     if terminal.is_interactive() {
         Ok(())
     } else {
