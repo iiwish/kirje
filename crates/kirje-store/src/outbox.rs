@@ -88,6 +88,7 @@ impl SqliteOutbox {
     }
 
     #[cfg(not(unix))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
     fn secure_files(&self) -> Result<(), MailError> {
         Ok(())
     }
@@ -1141,6 +1142,7 @@ fn secure_created_directory(path: &Path, created: bool) -> Result<(), MailError>
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn secure_created_directory(_path: &Path, _created: bool) -> Result<(), MailError> {
     Ok(())
 }
