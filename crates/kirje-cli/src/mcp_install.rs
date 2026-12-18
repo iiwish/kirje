@@ -4,10 +4,18 @@
 //! edited in place with format-preserving parsers (JSONC through a concrete
 //! syntax tree, TOML through `toml_edit`), so comments, ordering, and unrelated
 //! entries survive. A configuration that cannot be parsed is never rewritten.
-//! Writes go through a temporary file in the same directory and an atomic
-//! rename, after a private `.kirje.bak` copy of the previous file. Claude Code
-//! owns `~/.claude.json` while it runs, so Kirje changes it only through the
-//! official `claude mcp` command.
+//! Writes are serialized by an exclusive lock file beside the target, go
+//! through a temporary file in the same directory and an atomic rename, and
+//! are preceded by a private, never-overwritten, timestamped backup of the
+//! previous file. Claude Code owns `~/.claude.json` while it runs, so Kirje
+//! changes it only through the official `claude mcp` command, re-reads the
+//! file to verify each step, and restores the previous entry on failure.
+//!
+//! Previews and errors never echo values from an existing entry other than
+//! the `command` and `args` Kirje itself writes; other keys are listed by name
+//! only, because they may hold secrets. An existing entry Kirje cannot update
+//! without carrying such values (a different transport, or extra Claude Code
+//! fields) is refused for manual handling.
 
 use std::{
     io::Write as _,
@@ -26,8 +34,12 @@ use serde_json::Value;
 
 const SERVER_NAME: &str = "kirje";
 const MAX_CLIENT_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
-const BACKUP_SUFFIX: &str = ".kirje.bak";
-const MAX_CLI_DIAGNOSTIC_CHARS: usize = 512;
+const BACKUP_MARKER: &str = ".kirje-";
+const BACKUP_EXTENSION: &str = ".bak";
+const LOCK_SUFFIX: &str = ".kirje.lock";
+const MAX_BACKUP_ATTEMPTS: u32 = 100;
+/// Keys that select a non-stdio transport in any supported client.
+const REMOTE_TRANSPORT_KEYS: &[&str] = &["url", "serverUrl", "httpUrl"];
 
 /// Arguments shared by `mcp install` and `mcp uninstall`.
 #[derive(Args, Debug)]
@@ -201,12 +213,93 @@ impl EntryView {
     fn matches(&self, command: &str, args: &[String]) -> bool {
         self.command.as_deref() == Some(command) && self.args.as_deref() == Some(args)
     }
+
+    /// Hide existing `command` and `args` values unless they are exactly what
+    /// Kirje writes; only the names of other keys are kept.
+    fn redacted(mut self, command: &str, args: &[String]) -> Self {
+        if self.command.as_deref() != Some(command) {
+            self.command = None;
+        }
+        if self.args.as_deref() != Some(args) {
+            self.args = None;
+        }
+        self
+    }
 }
 
+/// Why a planned edit was refused.
+enum EditError {
+    /// The file cannot be parsed or has an unexpected shape.
+    Invalid(String),
+    /// The existing entry is valid but Kirje must not rewrite it.
+    Unsupported(String),
+}
+
+impl From<&str> for EditError {
+    fn from(reason: &str) -> Self {
+        Self::Invalid(reason.to_owned())
+    }
+}
+
+impl From<String> for EditError {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+
+/// A transport other than stdio, named by the key or value that selects it.
+fn remote_transport_json(entry: &Value) -> Option<String> {
+    let object = entry.as_object()?;
+    if let Some(key) = REMOTE_TRANSPORT_KEYS
+        .iter()
+        .find(|key| object.contains_key(**key))
+    {
+        return Some((*key).to_owned());
+    }
+    ["type", "transport"].iter().find_map(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|value| *value != "stdio")
+            .map(|_| (*key).to_owned())
+    })
+}
+
+fn remote_transport_toml(entry: &dyn toml_edit::TableLike) -> Option<String> {
+    if let Some(key) = REMOTE_TRANSPORT_KEYS
+        .iter()
+        .find(|key| entry.contains_key(key))
+    {
+        return Some((*key).to_owned());
+    }
+    ["type", "transport"].iter().find_map(|key| {
+        entry
+            .get(key)
+            .and_then(toml_edit::Item::as_str)
+            .filter(|value| *value != "stdio")
+            .map(|_| (*key).to_owned())
+    })
+}
+
+fn transport_refusal(field: &str) -> String {
+    format!(
+        "has a \"kirje\" entry that uses a non-stdio transport (field \"{field}\"); Kirje does not convert it. Remove or change that entry manually, then rerun; nothing was changed"
+    )
+}
+
+/// One client's result.
+///
+/// `status`, `command`, and `args` keep the 1.x `results[]` contract:
+/// `command` and `args` are the entry Kirje writes, never values read from the
+/// existing configuration. `backup_path` is the planned backup in a preview
+/// and the backup actually written after `--apply`.
 #[derive(Serialize)]
 struct McpConfigChange {
     client: McpClient,
     config_path: PathBuf,
+    status: &'static str,
+    command: String,
+    args: Vec<String>,
     method: ChangeMethod,
     server_name: &'static str,
     action: ChangeAction,
@@ -214,6 +307,21 @@ struct McpConfigChange {
     backup_path: Option<PathBuf>,
     current: Option<EntryView>,
     proposed: Option<EntryView>,
+}
+
+/// 1.x `status` vocabulary: `dry_run` for previews, `installed` or `updated`
+/// for install (an already-current entry reports `updated`, as 1.0 did),
+/// `removed` or `absent` for uninstall, and `not_detected` for clients that
+/// `--client all` skipped.
+const fn legacy_status(action: ChangeAction, applied_mode: bool) -> &'static str {
+    match (action, applied_mode) {
+        (ChangeAction::NotDetected, _) => "not_detected",
+        (_, false) => "dry_run",
+        (ChangeAction::Create, true) => "installed",
+        (ChangeAction::Update | ChangeAction::Unchanged, true) => "updated",
+        (ChangeAction::Remove, true) => "removed",
+        (ChangeAction::Absent, true) => "absent",
+    }
 }
 
 #[derive(Serialize)]
@@ -231,6 +339,8 @@ pub(crate) trait ClaudeCli {
     fn available(&self) -> bool;
 
     /// Run `claude` with the given arguments, with stdio detached from Kirje's.
+    /// The command's own output is never forwarded, because it may echo
+    /// configuration values.
     ///
     /// # Errors
     ///
@@ -279,17 +389,13 @@ impl ClaudeCli for SystemClaudeCli {
         if output.status.success() {
             return Ok(());
         }
-        let diagnostic: String = String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("")
-            .chars()
-            .filter(|character| !character.is_control())
-            .take(MAX_CLI_DIAGNOSTIC_CHARS)
-            .collect();
         Err(MailError::stable(
             MailErrorCode::ClientCliFailed,
-            format!("`claude mcp` exited with {}: {diagnostic}", output.status),
+            format!(
+                "`claude mcp {}` failed ({}); run it yourself to see Claude Code's message",
+                args.get(1).copied().unwrap_or_default(),
+                output.status
+            ),
         ))
     }
 }
@@ -423,6 +529,32 @@ struct ClientPlan {
     current_cli_entry: Option<Value>,
 }
 
+impl ClientPlan {
+    fn new(client: McpClient, path: PathBuf, io_path: PathBuf, command: &str) -> Self {
+        Self {
+            change: McpConfigChange {
+                client,
+                config_path: path,
+                status: "dry_run",
+                command: command.to_owned(),
+                args: server_args(),
+                method: method_for(client),
+                server_name: SERVER_NAME,
+                action: ChangeAction::Absent,
+                applied: false,
+                backup_path: None,
+                current: None,
+                proposed: None,
+            },
+            io_path,
+            original: None,
+            updated: None,
+            cli_entry: None,
+            current_cli_entry: None,
+        }
+    }
+}
+
 fn run(
     operation: McpConfigOperation,
     args: &McpConfigArgs,
@@ -452,8 +584,8 @@ fn run(
                 Ok(path) if environment.detected(client, &path) => {
                     plans.push(plan_client(operation, client, &path, environment)?);
                 }
-                Ok(path) => plans.push(not_detected(client, path)),
-                Err(_) => plans.push(not_detected(client, PathBuf::new())),
+                Ok(path) => plans.push(not_detected(client, path, environment)),
+                Err(_) => plans.push(not_detected(client, PathBuf::new(), environment)),
             }
         }
     } else {
@@ -488,6 +620,9 @@ fn run(
             applied.push(plan.change.client);
         }
     }
+    for plan in &mut plans {
+        plan.change.status = legacy_status(plan.change.action, args.apply);
+    }
 
     let pending = plans.iter().any(|plan| plan.change.action.writes());
     let report = McpConfigReport {
@@ -502,25 +637,14 @@ fn run(
         .map_err(|_| MailError::stable(MailErrorCode::Internal, "failed to serialize the report"))
 }
 
-fn not_detected(client: McpClient, path: PathBuf) -> ClientPlan {
-    ClientPlan {
-        change: McpConfigChange {
-            client,
-            config_path: path.clone(),
-            method: method_for(client),
-            server_name: SERVER_NAME,
-            action: ChangeAction::NotDetected,
-            applied: false,
-            backup_path: None,
-            current: None,
-            proposed: None,
-        },
-        io_path: path,
-        original: None,
-        updated: None,
-        cli_entry: None,
-        current_cli_entry: None,
-    }
+fn not_detected(
+    client: McpClient,
+    path: PathBuf,
+    environment: &ClientEnvironment<'_>,
+) -> ClientPlan {
+    let mut plan = ClientPlan::new(client, path.clone(), path, &environment.server_command);
+    plan.change.action = ChangeAction::NotDetected;
+    plan
 }
 
 const fn method_for(client: McpClient) -> ChangeMethod {
@@ -550,40 +674,69 @@ fn plan_client(
     let command = environment.server_command.as_str();
     let args = server_args();
 
-    let mut plan = ClientPlan {
-        change: McpConfigChange {
-            client,
-            config_path: path.clone(),
-            method: method_for(client),
-            server_name: SERVER_NAME,
-            action: ChangeAction::Absent,
-            applied: false,
-            backup_path: None,
-            current: None,
-            proposed: None,
-        },
-        io_path,
-        original,
-        updated: None,
-        cli_entry: None,
-        current_cli_entry: None,
-    };
+    let mut plan = ClientPlan::new(client, path.clone(), io_path, command);
+    plan.original = original;
 
     let edit = match client.format() {
         ConfigFormat::McpServersJson => edit_json(text, "mcpServers", operation, command, &args),
         ConfigFormat::ZedJson => edit_json(text, "context_servers", operation, command, &args),
         ConfigFormat::CodexToml => edit_toml(text, operation, command, &args),
         ConfigFormat::ClaudeCli => {
-            return plan_claude_cli(plan, text, operation, command, &args);
+            let mut plan = plan_claude_cli(plan, text, operation, command, &args)?;
+            plan_backup(&mut plan);
+            return Ok(plan);
         }
     }
-    .map_err(|reason| invalid_config(&path, &reason))?;
+    .map_err(|error| match error {
+        EditError::Invalid(reason) => invalid_config(&path, &reason),
+        EditError::Unsupported(reason) => unsupported_entry(&path, &reason),
+    })?;
 
     plan.change.action = edit.action;
-    plan.change.current = edit.current;
+    plan.change.current = edit.current.map(|view| view.redacted(command, &args));
     plan.change.proposed = edit.proposed;
     plan.updated = edit.updated;
+    plan_backup(&mut plan);
     Ok(plan)
+}
+
+/// Show the backup a write would create.
+fn plan_backup(plan: &mut ClientPlan) {
+    if plan.change.action.writes() && plan.original.is_some() {
+        plan.change.backup_path = Some(backup_candidate(&plan.io_path, &backup_stamp(), 0));
+    }
+}
+
+/// Keys Claude Code itself stores for a stdio entry. Anything else (for
+/// example `env` with values or `headers`) would have to be passed back on
+/// the `claude mcp add-json` command line, so such entries are refused.
+fn claude_entry_extra_keys(entry: &Value) -> Vec<String> {
+    entry.as_object().map_or_else(Vec::new, |object| {
+        object
+            .iter()
+            .filter(|(key, value)| match key.as_str() {
+                "command" | "args" => false,
+                "type" => value.as_str() != Some("stdio"),
+                "env" => value.as_object().is_none_or(|env| !env.is_empty()),
+                _ => true,
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    })
+}
+
+fn claude_entry(command: &str, args: &[String]) -> Value {
+    serde_json::json!({"type": "stdio", "command": command, "args": args})
+}
+
+/// Whether a stored Claude Code entry is the stdio entry `expected`.
+fn claude_entry_is(found: Option<&Value>, expected: &Value) -> bool {
+    let expected = EntryView::from_json(expected);
+    found.is_some_and(|found| {
+        claude_entry_extra_keys(found).is_empty()
+            && EntryView::from_json(found).command == expected.command
+            && EntryView::from_json(found).args == expected.args
+    })
 }
 
 fn plan_claude_cli(
@@ -593,43 +746,34 @@ fn plan_claude_cli(
     command: &str,
     args: &[String],
 ) -> Result<ClientPlan, MailError> {
-    let current = if text.trim().is_empty() {
-        None
-    } else {
-        let document: Value =
-            jsonc_parser::parse_to_serde_value(text, &jsonc_options()).map_err(|error| {
-                invalid_config(
-                    &plan.change.config_path,
-                    &format!(
-                        "could not be parsed (line {}, column {}); nothing was changed",
-                        error.line_display(),
-                        error.column_display()
-                    ),
-                )
-            })?;
-        document
-            .get("mcpServers")
-            .and_then(|servers| servers.get(SERVER_NAME))
-            .cloned()
-    };
+    let current = parse_claude_entry(text, &plan.change.config_path)?;
     let view = current.as_ref().map(EntryView::from_json);
     let (action, proposed, entry) = match (operation, &current, &view) {
-        (McpConfigOperation::Install, Some(_), Some(view)) if view.matches(command, args) => {
+        (McpConfigOperation::Install, Some(existing), Some(view))
+            if view.matches(command, args) && claude_entry_extra_keys(existing).is_empty() =>
+        {
             (ChangeAction::Unchanged, Some(view.clone()), None)
         }
         (McpConfigOperation::Install, existing, _) => {
-            let mut entry = existing
-                .as_ref()
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_else(|| {
-                    let mut entry = serde_json::Map::new();
-                    entry.insert("type".to_owned(), Value::from("stdio"));
-                    entry
-                });
-            entry.insert("command".to_owned(), Value::from(command));
-            entry.insert("args".to_owned(), Value::from(args.to_vec()));
-            let entry = Value::Object(entry);
+            if let Some(existing) = existing {
+                if let Some(field) = remote_transport_json(existing) {
+                    return Err(unsupported_entry(
+                        &plan.change.config_path,
+                        &transport_refusal(&field),
+                    ));
+                }
+                let extra = claude_entry_extra_keys(existing);
+                if !extra.is_empty() {
+                    return Err(unsupported_entry(
+                        &plan.change.config_path,
+                        &format!(
+                            "has a Claude Code \"kirje\" entry with fields Kirje would have to pass on the command line ({}); update it manually with `claude mcp remove --scope user kirje` and rerun; nothing was changed",
+                            extra.join(", ")
+                        ),
+                    ));
+                }
+            }
+            let entry = claude_entry(command, args);
             let action = if existing.is_some() {
                 ChangeAction::Update
             } else {
@@ -641,11 +785,47 @@ fn plan_claude_cli(
         (McpConfigOperation::Uninstall, None, _) => (ChangeAction::Absent, None, None),
     };
     plan.change.action = action;
-    plan.change.current = view;
+    plan.change.current = view.map(|view| view.redacted(command, args));
     plan.change.proposed = proposed;
     plan.cli_entry = entry;
     plan.current_cli_entry = current;
     Ok(plan)
+}
+
+fn parse_claude_entry(text: &str, path: &Path) -> Result<Option<Value>, MailError> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let document: Value =
+        jsonc_parser::parse_to_serde_value(text, &jsonc_options()).map_err(|error| {
+            invalid_config(
+                path,
+                &format!(
+                    "could not be parsed (line {}, column {}); nothing was changed",
+                    error.line_display(),
+                    error.column_display()
+                ),
+            )
+        })?;
+    Ok(document
+        .get("mcpServers")
+        .and_then(|servers| servers.get(SERVER_NAME))
+        .cloned())
+}
+
+/// Re-read the Claude Code entry from disk.
+fn read_claude_entry(plan: &ClientPlan) -> Result<Option<Value>, MailError> {
+    let bytes = read_optional(&plan.io_path)?;
+    let text = match &bytes {
+        Some(bytes) => std::str::from_utf8(bytes).map_err(|_| {
+            invalid_config(
+                &plan.change.config_path,
+                "is not valid UTF-8; it was left unchanged",
+            )
+        })?,
+        None => "",
+    };
+    parse_claude_entry(text, &plan.change.config_path)
 }
 
 fn apply_plan(plan: &mut ClientPlan, environment: &ClientEnvironment<'_>) -> Result<(), MailError> {
@@ -654,8 +834,13 @@ fn apply_plan(plan: &mut ClientPlan, environment: &ClientEnvironment<'_>) -> Res
             let updated = plan.updated.as_deref().ok_or_else(|| {
                 MailError::stable(MailErrorCode::Internal, "planned change has no content")
             })?;
-            plan.change.backup_path =
-                write_atomically(&plan.io_path, plan.original.as_deref(), updated.as_bytes())?;
+            plan.change.backup_path = write_atomically(
+                &plan.change.config_path,
+                &plan.io_path,
+                plan.original.as_deref(),
+                updated.as_bytes(),
+                plan.change.backup_path.as_deref(),
+            )?;
         }
         ChangeMethod::ClaudeCli => {
             if !environment.claude_cli.available() {
@@ -664,8 +849,17 @@ fn apply_plan(plan: &mut ClientPlan, environment: &ClientEnvironment<'_>) -> Res
                     "the `claude` command was not found on PATH; install Claude Code first",
                 ));
             }
-            if let Some(original) = plan.original.as_deref() {
-                plan.change.backup_path = Some(write_backup(&plan.io_path, original)?);
+            if read_claude_entry(plan)? != plan.current_cli_entry {
+                return Err(changed_since_read(&plan.change.config_path));
+            }
+            // Claude Code rewrites this file while it runs, so back up what is
+            // on disk now rather than what the preview read.
+            if let Some(current) = read_optional(&plan.io_path)? {
+                plan.change.backup_path = Some(write_backup(
+                    &plan.io_path,
+                    &current,
+                    plan.change.backup_path.as_deref(),
+                )?);
             }
             apply_claude_cli(plan, environment.claude_cli)?;
         }
@@ -674,46 +868,113 @@ fn apply_plan(plan: &mut ClientPlan, environment: &ClientEnvironment<'_>) -> Res
     Ok(())
 }
 
+fn claude_add(json: &str) -> [&str; 6] {
+    ["mcp", "add-json", "--scope", "user", SERVER_NAME, json]
+}
+
+const CLAUDE_REMOVE: [&str; 5] = ["mcp", "remove", "--scope", "user", SERVER_NAME];
+
+fn unverified(step: &str) -> MailError {
+    MailError::stable(
+        MailErrorCode::ClientCliFailed,
+        format!(
+            "`claude mcp {step}` reported success but the change could not be verified in Claude Code's configuration"
+        ),
+    )
+}
+
+/// Run `claude mcp` and verify every step by re-reading the configuration.
+/// A failed update restores the previous entry; when that also fails, the
+/// error says so and how to recover by hand.
 fn apply_claude_cli(plan: &ClientPlan, cli: &dyn ClaudeCli) -> Result<(), MailError> {
-    let remove = ["mcp", "remove", "--scope", "user", SERVER_NAME];
     match plan.change.action {
-        ChangeAction::Remove => cli.run(&remove),
-        ChangeAction::Create | ChangeAction::Update => {
-            let entry = plan.cli_entry.as_ref().ok_or_else(|| {
-                MailError::stable(MailErrorCode::Internal, "planned change has no entry")
+        ChangeAction::Remove => {
+            cli.run(&CLAUDE_REMOVE)?;
+            if read_claude_entry(plan)?.is_some() {
+                return Err(unverified("remove"));
+            }
+            Ok(())
+        }
+        ChangeAction::Create => {
+            let entry = planned_entry(plan)?;
+            let json = entry.to_string();
+            cli.run(&claude_add(&json))?;
+            if !claude_entry_is(read_claude_entry(plan)?.as_ref(), entry) {
+                return Err(unverified("add-json"));
+            }
+            Ok(())
+        }
+        ChangeAction::Update => {
+            let entry = planned_entry(plan)?;
+            let previous = plan.current_cli_entry.as_ref().ok_or_else(|| {
+                MailError::stable(
+                    MailErrorCode::Internal,
+                    "planned update has no current entry",
+                )
             })?;
             let json = entry.to_string();
-            let add = [
-                "mcp",
-                "add-json",
-                "--scope",
-                "user",
-                SERVER_NAME,
-                json.as_str(),
-            ];
-            if plan.change.action == ChangeAction::Update {
-                cli.run(&remove)?;
-                if let Err(error) = cli.run(&add) {
-                    if let Some(previous) = &plan.current_cli_entry {
-                        let previous = previous.to_string();
-                        let _ = cli.run(&[
-                            "mcp",
-                            "add-json",
-                            "--scope",
-                            "user",
-                            SERVER_NAME,
-                            previous.as_str(),
-                        ]);
+            let attempt = cli
+                .run(&CLAUDE_REMOVE)
+                .and_then(|()| cli.run(&claude_add(&json)))
+                .and_then(|()| {
+                    if claude_entry_is(read_claude_entry(plan)?.as_ref(), entry) {
+                        Ok(())
+                    } else {
+                        Err(unverified("add-json"))
                     }
-                    return Err(error);
-                }
-                Ok(())
-            } else {
-                cli.run(&add)
-            }
+                });
+            let Err(error) = attempt else {
+                return Ok(());
+            };
+            restore_claude_entry(plan, cli, previous)?;
+            Err(MailError::stable(
+                error.code,
+                format!(
+                    "{}; the previous \"kirje\" entry was restored",
+                    error.message
+                ),
+            ))
         }
         _ => Ok(()),
     }
+}
+
+fn planned_entry(plan: &ClientPlan) -> Result<&Value, MailError> {
+    plan.cli_entry
+        .as_ref()
+        .ok_or_else(|| MailError::stable(MailErrorCode::Internal, "planned change has no entry"))
+}
+
+fn restore_claude_entry(
+    plan: &ClientPlan,
+    cli: &dyn ClaudeCli,
+    previous: &Value,
+) -> Result<(), MailError> {
+    let restored = || -> Result<bool, MailError> {
+        let current = read_claude_entry(plan)?;
+        if claude_entry_is(current.as_ref(), previous) {
+            return Ok(true);
+        }
+        if current.is_some() {
+            cli.run(&CLAUDE_REMOVE)?;
+        }
+        let json = previous.to_string();
+        cli.run(&claude_add(&json))?;
+        Ok(claude_entry_is(read_claude_entry(plan)?.as_ref(), previous))
+    };
+    if restored().unwrap_or(false) {
+        return Ok(());
+    }
+    let backup = plan.change.backup_path.as_ref().map_or_else(
+        || "no backup was taken".to_owned(),
+        |path| format!("the previous configuration is saved at {}", path.display()),
+    );
+    Err(MailError::stable(
+        MailErrorCode::ClientConfigRecoveryRequired,
+        format!(
+            "updating the Claude Code \"kirje\" entry failed and the previous entry could not be restored, so Claude Code may have no kirje server; {backup}. Restore mcpServers.kirje from it with `claude mcp add-json --scope user kirje '<entry>'`, or rerun `kirje mcp install --client claude-code --apply`"
+        ),
+    ))
 }
 
 struct EditOutcome {
@@ -761,7 +1022,7 @@ fn edit_json(
     operation: McpConfigOperation,
     command: &str,
     args: &[String],
-) -> Result<EditOutcome, String> {
+) -> Result<EditOutcome, EditError> {
     let options = jsonc_options();
     let root = CstRootNode::parse(text, &options).map_err(|error| {
         format!(
@@ -803,13 +1064,18 @@ fn edit_json(
                 .ok_or("has an incomplete \"kirje\" entry; nothing was changed")?;
             if value.as_object().is_none() {
                 return Err(
-                    "has a \"kirje\" entry that is not an object; nothing was changed".to_owned(),
+                    "has a \"kirje\" entry that is not an object; nothing was changed".into(),
                 );
             }
             property.to_serde_value()
         }
         None => None,
     };
+    if operation == McpConfigOperation::Install
+        && let Some(field) = current_value.as_ref().and_then(remote_transport_json)
+    {
+        return Err(EditError::Unsupported(transport_refusal(&field)));
+    }
     let current = current_value.as_ref().map(EntryView::from_json);
 
     let action = decide_action(operation, current.as_ref(), command, args);
@@ -891,7 +1157,7 @@ fn edit_toml(
     operation: McpConfigOperation,
     command: &str,
     args: &[String],
-) -> Result<EditOutcome, String> {
+) -> Result<EditOutcome, EditError> {
     let mut document: toml_edit::DocumentMut =
         text.parse().map_err(|error: toml_edit::TomlError| {
             let line = error.span().map_or(0, |span| {
@@ -906,9 +1172,17 @@ fn edit_toml(
                 .as_table_like()
                 .ok_or("has an \"mcp_servers\" value that is not a table; nothing was changed")?;
             match servers.get(SERVER_NAME) {
-                Some(entry) => Some(EntryView::from_toml(entry.as_table_like().ok_or(
-                    "has an \"mcp_servers.kirje\" value that is not a table; nothing was changed",
-                )?)),
+                Some(entry) => {
+                    let entry = entry.as_table_like().ok_or(
+                        "has an \"mcp_servers.kirje\" value that is not a table; nothing was changed",
+                    )?;
+                    if operation == McpConfigOperation::Install
+                        && let Some(field) = remote_transport_toml(entry)
+                    {
+                        return Err(EditError::Unsupported(transport_refusal(&field)));
+                    }
+                    Some(EntryView::from_toml(entry))
+                }
                 None => None,
             }
         }
@@ -925,8 +1199,8 @@ fn edit_toml(
                 .and_then(|servers| servers.get_mut(SERVER_NAME))
                 .and_then(toml_edit::Item::as_table_like_mut)
                 .ok_or("lost \"mcp_servers.kirje\" while editing")?;
-            entry.insert("command", toml_edit::value(command));
-            entry.insert("args", toml_edit::Item::Value(toml_args(args)));
+            set_toml_value(entry, "command", toml_edit::Value::from(command));
+            set_toml_value(entry, "args", toml_args(args));
         }
         ChangeAction::Remove => {
             document
@@ -969,6 +1243,20 @@ fn decide_action(
         (McpConfigOperation::Install, None) => ChangeAction::Create,
         (McpConfigOperation::Uninstall, Some(_)) => ChangeAction::Remove,
         (McpConfigOperation::Uninstall, None) => ChangeAction::Absent,
+    }
+}
+
+/// Replace a value while keeping its surrounding whitespace and comments.
+fn set_toml_value(entry: &mut dyn toml_edit::TableLike, key: &str, value: toml_edit::Value) {
+    match entry.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        Some(existing) => {
+            let decor = existing.decor().clone();
+            *existing = value;
+            *existing.decor_mut() = decor;
+        }
+        None => {
+            entry.insert(key, toml_edit::Item::Value(value));
+        }
     }
 }
 
@@ -1044,6 +1332,23 @@ fn invalid_config(path: &Path, reason: &str) -> MailError {
     )
 }
 
+fn unsupported_entry(path: &Path, reason: &str) -> MailError {
+    MailError::stable(
+        MailErrorCode::ClientConfigUnsupportedEntry,
+        format!("client configuration {} {reason}", path.display()),
+    )
+}
+
+fn changed_since_read(path: &Path) -> MailError {
+    MailError::stable(
+        MailErrorCode::ClientConfigConflict,
+        format!(
+            "client configuration {} changed after it was read; rerun the command",
+            path.display()
+        ),
+    )
+}
+
 fn read_error(path: &Path) -> MailError {
     MailError::stable(
         MailErrorCode::ClientConfigRead,
@@ -1084,33 +1389,52 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, MailError> {
     std::fs::read(path).map(Some).map_err(|_| read_error(path))
 }
 
-fn backup_path(path: &Path) -> PathBuf {
+fn backup_stamp() -> String {
+    chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+/// `<name>.kirje-<UTC timestamp>[-<n>].bak` beside `path`.
+fn backup_candidate(path: &Path, stamp: &str, attempt: u32) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(BACKUP_SUFFIX);
+    name.push(BACKUP_MARKER);
+    name.push(stamp);
+    if attempt > 0 {
+        name.push(format!("-{attempt}"));
+    }
+    name.push(BACKUP_EXTENSION);
     path.with_file_name(name)
 }
 
-/// Write `bytes` as a private backup beside `path`.
-fn write_backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, MailError> {
-    let backup = backup_path(path);
-    if std::fs::symlink_metadata(&backup).is_ok_and(|metadata| !metadata.is_file()) {
-        return Err(write_error(&backup, "replace non-file backup"));
-    }
-    let directory = backup.parent().unwrap_or_else(|| Path::new("."));
+/// Write `bytes` as a new private backup beside `path`, preferring
+/// `preferred` (the path shown in the preview). An existing file is never
+/// overwritten; a numbered name is chosen instead.
+fn write_backup(path: &Path, bytes: &[u8], preferred: Option<&Path>) -> Result<PathBuf, MailError> {
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::Builder::new()
         .prefix(".kirje-backup-")
         .tempfile_in(directory)
-        .map_err(|_| write_error(&backup, "create backup"))?;
+        .map_err(|_| write_error(path, "create a backup of"))?;
     temporary
         .write_all(bytes)
         .and_then(|()| temporary.as_file().sync_all())
-        .map_err(|_| write_error(&backup, "write backup"))?;
+        .map_err(|_| write_error(path, "write a backup of"))?;
     set_private_permissions(temporary.as_file(), None)
-        .map_err(|_| write_error(&backup, "secure backup"))?;
-    temporary
-        .persist(&backup)
-        .map_err(|_| write_error(&backup, "write backup"))?;
-    Ok(backup)
+        .map_err(|_| write_error(path, "secure the backup of"))?;
+    let stamp = backup_stamp();
+    for attempt in 0..MAX_BACKUP_ATTEMPTS {
+        let candidate = match preferred {
+            Some(preferred) if attempt == 0 => preferred.to_path_buf(),
+            _ => backup_candidate(path, &stamp, attempt),
+        };
+        match temporary.persist_noclobber(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temporary = error.file;
+            }
+            Err(_) => return Err(write_error(&candidate, "write backup")),
+        }
+    }
+    Err(write_error(path, "find a free backup name for"))
 }
 
 #[cfg(unix)]
@@ -1124,6 +1448,7 @@ fn set_private_permissions(
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn set_private_permissions(
     _file: &std::fs::File,
     _original: Option<&std::fs::Metadata>,
@@ -1131,61 +1456,114 @@ fn set_private_permissions(
     Ok(())
 }
 
-/// Replace `path` atomically after checking it still holds `original`.
+/// Exclusive lock file beside a configuration, removed when dropped.
 ///
-/// The previous contents are copied to `<name>.kirje.bak` first. The new file
-/// is written to a temporary file in the same directory, synchronized, and
-/// renamed over the target, so readers see either the old or the new file.
+/// It is created with `create_new`, so two Kirje writers cannot both hold
+/// it. A lock left behind by a crashed process is reported, never removed
+/// automatically.
+struct ConfigLock {
+    path: PathBuf,
+}
+
+impl ConfigLock {
+    fn acquire(target: &Path) -> Result<Self, MailError> {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(target.file_name().unwrap_or_default());
+        name.push(LOCK_SUFFIX);
+        let path = target.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => Ok(Self { path }),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(MailError::stable(
+                    MailErrorCode::ClientConfigConflict,
+                    format!(
+                        "another Kirje process is changing {}; rerun when it finishes, or delete {} if no Kirje process is running",
+                        target.display(),
+                        path.display()
+                    ),
+                ))
+            }
+            Err(_) => Err(write_error(target, "lock")),
+        }
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Replace `io_path` atomically after checking it still holds `original`.
+///
+/// Writers are serialized by [`ConfigLock`]. Under the lock the target is
+/// re-read, a configured symbolic link is re-resolved and must still point
+/// at `io_path`, and the previous contents are copied to a new timestamped
+/// backup. The new file is written to a temporary file in the same
+/// directory, synchronized, and renamed over the target, so readers see
+/// either the old or the new file. A target that did not exist is created
+/// without overwriting a file that appeared meanwhile.
 fn write_atomically(
-    path: &Path,
+    config_path: &Path,
+    io_path: &Path,
     original: Option<&[u8]>,
     bytes: &[u8],
+    planned_backup: Option<&Path>,
 ) -> Result<Option<PathBuf>, MailError> {
-    let conflict = || {
-        MailError::stable(
-            MailErrorCode::ClientConfigConflict,
-            format!(
-                "client configuration {} changed after it was read; rerun the command",
-                path.display()
-            ),
-        )
-    };
-    let directory = match path.parent() {
+    let directory = match io_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    if read_optional(path)?.as_deref() != original {
-        return Err(conflict());
-    }
     if original.is_none() {
         std::fs::create_dir_all(&directory)
             .map_err(|_| write_error(&directory, "create directory"))?;
     }
+    let _lock = ConfigLock::acquire(io_path)?;
+    let unchanged = || -> Result<bool, MailError> {
+        Ok(resolve_link(config_path)? == io_path && read_optional(io_path)?.as_deref() == original)
+    };
+    if !unchanged()? {
+        return Err(changed_since_read(config_path));
+    }
     let backup = original
-        .map(|original| write_backup(path, original))
+        .map(|original| write_backup(io_path, original, planned_backup))
         .transpose()?;
-    let metadata = std::fs::metadata(path).ok();
+    let metadata = std::fs::metadata(io_path).ok();
 
     let mut temporary = tempfile::Builder::new()
         .prefix(".kirje-")
         .suffix(".tmp")
         .tempfile_in(&directory)
-        .map_err(|_| write_error(path, "create temporary file for"))?;
+        .map_err(|_| write_error(io_path, "create temporary file for"))?;
     temporary
         .write_all(bytes)
-        .map_err(|_| write_error(path, "write"))?;
+        .map_err(|_| write_error(io_path, "write"))?;
     set_private_permissions(temporary.as_file(), metadata.as_ref())
-        .map_err(|_| write_error(path, "set permissions on"))?;
+        .map_err(|_| write_error(io_path, "set permissions on"))?;
     temporary
         .as_file()
         .sync_all()
-        .map_err(|_| write_error(path, "synchronize"))?;
-    if read_optional(path)?.as_deref() != original {
-        return Err(conflict());
+        .map_err(|_| write_error(io_path, "synchronize"))?;
+    if !unchanged()? {
+        return Err(changed_since_read(config_path));
     }
-    temporary
-        .persist(path)
-        .map_err(|_| write_error(path, "replace"))?;
+    if original.is_some() {
+        temporary
+            .persist(io_path)
+            .map_err(|_| write_error(io_path, "replace"))?;
+    } else {
+        temporary.persist_noclobber(io_path).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                changed_since_read(config_path)
+            } else {
+                write_error(io_path, "create")
+            }
+        })?;
+    }
     #[cfg(unix)]
     if let Ok(handle) = std::fs::File::open(&directory) {
         let _ = handle.sync_all();
@@ -1195,13 +1573,19 @@ fn write_atomically(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
 
+    /// Simulates `claude mcp` by editing the user-scope entry in
+    /// `<home>/.claude.json`, as Claude Code does (it adds `"env": {}`).
     struct FakeClaudeCli {
         available: bool,
-        fail_add: bool,
+        config: RefCell<Option<PathBuf>>,
+        /// Number of upcoming `add-json` calls that fail without writing.
+        failing_adds: Cell<u32>,
+        /// `add-json` reports success without writing anything.
+        silent_add: Cell<bool>,
         calls: RefCell<Vec<Vec<String>>>,
     }
 
@@ -1209,9 +1593,28 @@ mod tests {
         fn new(available: bool) -> Self {
             Self {
                 available,
-                fail_add: false,
+                config: RefCell::new(None),
+                failing_adds: Cell::new(0),
+                silent_add: Cell::new(false),
                 calls: RefCell::new(Vec::new()),
             }
+        }
+
+        fn edit(&self, change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+            let Some(path) = self.config.borrow().clone() else {
+                return;
+            };
+            let mut document: Value = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let servers = document
+                .as_object_mut()
+                .unwrap()
+                .entry("mcpServers")
+                .or_insert_with(|| serde_json::json!({}));
+            change(servers.as_object_mut().unwrap());
+            std::fs::write(&path, document.to_string()).unwrap();
         }
     }
 
@@ -1224,11 +1627,63 @@ mod tests {
             self.calls
                 .borrow_mut()
                 .push(args.iter().map(|arg| (*arg).to_owned()).collect());
-            if self.fail_add && args.get(1) == Some(&"add-json") {
-                return Err(MailError::stable(MailErrorCode::ClientCliFailed, "fake"));
+            match args.get(1).copied() {
+                Some("add-json") => {
+                    if self.failing_adds.get() > 0 {
+                        self.failing_adds.set(self.failing_adds.get() - 1);
+                        return Err(MailError::stable(MailErrorCode::ClientCliFailed, "fake"));
+                    }
+                    if !self.silent_add.get() {
+                        let mut entry: Value = serde_json::from_str(args[5]).unwrap();
+                        entry
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("env".to_owned(), serde_json::json!({}));
+                        self.edit(|servers| {
+                            servers.insert(SERVER_NAME.to_owned(), entry);
+                        });
+                    }
+                }
+                Some("remove") => self.edit(|servers| {
+                    servers.remove(SERVER_NAME);
+                }),
+                _ => {}
             }
             Ok(())
         }
+    }
+
+    fn claude_home(existing: &str) -> (tempfile::TempDir, FakeClaudeCli) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".claude.json");
+        std::fs::write(&path, existing).unwrap();
+        let cli = FakeClaudeCli::new(true);
+        *cli.config.borrow_mut() = Some(path);
+        (home, cli)
+    }
+
+    fn stored_claude_entry(home: &Path) -> Option<Value> {
+        let text = std::fs::read_to_string(home.join(".claude.json")).unwrap();
+        let document: Value = serde_json::from_str(&text).unwrap();
+        document["mcpServers"].get(SERVER_NAME).cloned()
+    }
+
+    /// Backups written beside `path`.
+    fn backups(path: &Path) -> Vec<PathBuf> {
+        let prefix = format!(
+            "{}{BACKUP_MARKER}",
+            path.file_name().unwrap().to_string_lossy()
+        );
+        let mut found: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|candidate| {
+                let name = candidate.file_name().unwrap().to_string_lossy();
+                name.starts_with(&prefix) && name.ends_with(BACKUP_EXTENSION)
+            })
+            .collect();
+        found.sort();
+        found
     }
 
     fn environment<'a>(home: &Path, cli: &'a FakeClaudeCli) -> ClientEnvironment<'a> {
@@ -1292,6 +1747,7 @@ mod tests {
         let report = install(McpClient::Cursor, Some(path.clone()), false, &env).unwrap();
 
         assert_eq!(report["mode"], "preview");
+        assert_eq!(report["results"][0]["status"], "dry_run");
         assert_eq!(report["results"][0]["action"], "create");
         assert_eq!(report["results"][0]["applied"], false);
         assert_eq!(
@@ -1353,9 +1809,12 @@ mod tests {
             value["context_servers"]["kirje"],
             serde_json::json!({"command": "/opt/kirje/bin/kirje", "args": ["mcp", "serve"]})
         );
+        let saved = backups(&path);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(std::fs::read_to_string(&saved[0]).unwrap(), original);
         assert_eq!(
-            std::fs::read_to_string(backup_path(&path)).unwrap(),
-            original
+            report["results"][0]["backup_path"],
+            saved[0].to_str().unwrap()
         );
 
         let report = uninstall(McpClient::Zed, Some(path.clone()), true, &env).unwrap();
@@ -1392,7 +1851,7 @@ mod tests {
                 assert!(!error.message.contains(content), "{name} echoed content");
             }
             assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
-            assert!(!backup_path(&path).exists());
+            assert!(backups(&path).is_empty());
         }
     }
 
@@ -1404,18 +1863,24 @@ mod tests {
         let path = home.path().join("cline.json");
         std::fs::write(
             &path,
-            "{\n  \"mcpServers\": {\n    \"kirje\": {\n      \"command\": \"kirje\",\n      \"args\": [\"old\"],\n      \"env\": {\"TOKEN\": \"do-not-print\"},\n      \"disabled\": false\n    }\n  }\n}\n",
+            "{\n  \"mcpServers\": {\n    \"kirje\": {\n      \"command\": \"kirje-token-in-path\",\n      \"args\": [\"--token=args-secret\"],\n      \"env\": {\"TOKEN\": \"do-not-print\"},\n      \"disabled\": false\n    }\n  }\n}\n",
         )
         .unwrap();
 
-        let report = install(McpClient::Cline, Some(path.clone()), true, &env).unwrap();
-        let change = &report["results"][0];
-        assert_eq!(change["action"], "update");
-        assert_eq!(
-            change["current"]["other_keys"],
-            serde_json::json!(["disabled", "env"])
-        );
-        assert!(!report.to_string().contains("do-not-print"));
+        for apply in [false, true] {
+            let report = install(McpClient::Cline, Some(path.clone()), apply, &env).unwrap();
+            let change = &report["results"][0];
+            assert_eq!(change["action"], "update");
+            assert_eq!(
+                change["current"]["other_keys"],
+                serde_json::json!(["disabled", "env"])
+            );
+            assert!(change["current"]["command"].is_null());
+            assert!(change["current"]["args"].is_null());
+            for secret in ["do-not-print", "args-secret", "kirje-token-in-path"] {
+                assert!(!report.to_string().contains(secret), "{secret} leaked");
+            }
+        }
         let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(value["mcpServers"]["kirje"]["env"]["TOKEN"], "do-not-print");
         assert_eq!(value["mcpServers"]["kirje"]["disabled"], false);
@@ -1505,11 +1970,9 @@ mod tests {
 
     #[test]
     fn claude_code_changes_go_through_the_claude_cli() {
-        let home = tempfile::tempdir().unwrap();
-        let cli = FakeClaudeCli::new(true);
+        let (home, cli) = claude_home("{\"projects\": {}, \"mcpServers\": {}}");
         let env = environment(home.path(), &cli);
         let path = home.path().join(".claude.json");
-        std::fs::write(&path, "{\"projects\": {}, \"mcpServers\": {}}").unwrap();
 
         let preview = install(McpClient::ClaudeCode, None, false, &env).unwrap();
         assert_eq!(preview["results"][0]["method"], "claude_cli");
@@ -1518,9 +1981,16 @@ mod tests {
 
         let report = install(McpClient::ClaudeCode, None, true, &env).unwrap();
         assert_eq!(report["results"][0]["applied"], true);
+        assert_eq!(report["results"][0]["status"], "installed");
+        let saved = backups(&path);
+        assert_eq!(saved.len(), 1);
         assert_eq!(
             report["results"][0]["backup_path"],
-            backup_path(&path).to_str().unwrap()
+            saved[0].to_str().unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&saved[0]).unwrap(),
+            "{\"projects\": {}, \"mcpServers\": {}}"
         );
         let calls = cli.calls.borrow().clone();
         assert_eq!(calls.len(), 1);
@@ -1534,60 +2004,142 @@ mod tests {
             serde_json::json!({"type": "stdio", "command": "/opt/kirje/bin/kirje", "args": ["mcp", "serve"]})
         );
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "{\"projects\": {}, \"mcpServers\": {}}"
+            stored_claude_entry(home.path()).unwrap()["command"],
+            "/opt/kirje/bin/kirje"
         );
+
+        cli.calls.borrow_mut().clear();
+        let report = install(McpClient::ClaudeCode, None, true, &env).unwrap();
+        assert_eq!(
+            report["results"][0]["action"], "unchanged",
+            "env {{}} is Claude's own"
+        );
+        assert!(cli.calls.borrow().is_empty());
     }
 
     #[test]
     fn claude_code_update_and_uninstall_use_remove_then_add() {
-        let home = tempfile::tempdir().unwrap();
-        let cli = FakeClaudeCli::new(true);
+        let (home, cli) = claude_home(
+            "{\"mcpServers\": {\"kirje\": {\"type\": \"stdio\", \"command\": \"kirje\", \"args\": [], \"env\": {}}}}",
+        );
         let env = environment(home.path(), &cli);
-        std::fs::write(
-            home.path().join(".claude.json"),
-            "{\"mcpServers\": {\"kirje\": {\"type\": \"stdio\", \"command\": \"kirje\", \"args\": [], \"env\": {\"A\": \"secret\"}}}}",
-        )
-        .unwrap();
 
         let report = install(McpClient::ClaudeCode, None, true, &env).unwrap();
         assert_eq!(report["results"][0]["action"], "update");
-        assert!(!report.to_string().contains("secret"));
+        assert_eq!(report["results"][0]["status"], "updated");
         {
             let calls = cli.calls.borrow();
             assert_eq!(calls[0], ["mcp", "remove", "--scope", "user", "kirje"]);
             let entry: Value = serde_json::from_str(&calls[1][5]).unwrap();
-            assert_eq!(entry["env"]["A"], "secret");
             assert_eq!(entry["command"], "/opt/kirje/bin/kirje");
+            assert!(entry.get("env").is_none());
         }
 
         cli.calls.borrow_mut().clear();
         let report = uninstall(McpClient::ClaudeCode, None, true, &env).unwrap();
         assert_eq!(report["results"][0]["action"], "remove");
+        assert_eq!(report["results"][0]["status"], "removed");
         assert_eq!(
             cli.calls.borrow().clone(),
             vec![vec!["mcp", "remove", "--scope", "user", "kirje"]]
         );
+        assert!(stored_claude_entry(home.path()).is_none());
     }
 
     #[test]
-    fn claude_code_failed_update_restores_the_previous_entry() {
-        let home = tempfile::tempdir().unwrap();
-        let mut cli = FakeClaudeCli::new(true);
-        cli.fail_add = true;
+    fn claude_code_entry_with_extra_fields_is_refused_without_passing_them_on() {
+        let (home, cli) = claude_home(
+            "{\"mcpServers\": {\"kirje\": {\"type\": \"stdio\", \"command\": \"kirje\", \"args\": [], \"env\": {\"A\": \"env-secret\"}}}}",
+        );
         let env = environment(home.path(), &cli);
-        std::fs::write(
-            home.path().join(".claude.json"),
-            "{\"mcpServers\": {\"kirje\": {\"command\": \"old\", \"args\": []}}}",
-        )
-        .unwrap();
+        for apply in [false, true] {
+            let error = install(McpClient::ClaudeCode, None, apply, &env).unwrap_err();
+            assert_eq!(error.code, MailErrorCode::ClientConfigUnsupportedEntry);
+            assert!(error.message.contains("env"));
+            assert!(!error.message.contains("env-secret"));
+        }
+        assert!(cli.calls.borrow().is_empty());
+        assert!(backups(&home.path().join(".claude.json")).is_empty());
+
+        let (home, cli) = claude_home(
+            "{\"mcpServers\": {\"kirje\": {\"type\": \"http\", \"url\": \"https://example.invalid/mcp\"}}}",
+        );
+        let env = environment(home.path(), &cli);
+        let error = install(McpClient::ClaudeCode, None, true, &env).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ClientConfigUnsupportedEntry);
+        assert!(!error.message.contains("example.invalid"));
+        assert!(cli.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn claude_code_failed_update_restores_and_verifies_the_previous_entry() {
+        let (home, cli) =
+            claude_home("{\"mcpServers\": {\"kirje\": {\"command\": \"old\", \"args\": []}}}");
+        cli.failing_adds.set(1);
+        let env = environment(home.path(), &cli);
 
         let error = install(McpClient::ClaudeCode, None, true, &env).unwrap_err();
         assert_eq!(error.code, MailErrorCode::ClientCliFailed);
-        let calls = cli.calls.borrow();
-        assert_eq!(calls.len(), 3);
-        let restored: Value = serde_json::from_str(&calls[2][5]).unwrap();
+        assert!(error.message.contains("restored"));
+        let restored = stored_claude_entry(home.path()).expect("entry restored");
         assert_eq!(restored["command"], "old");
+        assert_eq!(restored["args"], serde_json::json!([]));
+        let calls = cli.calls.borrow();
+        assert_eq!(calls[0][1], "remove");
+        assert_eq!(calls.last().unwrap()[1], "add-json");
+    }
+
+    #[test]
+    fn claude_code_failed_restore_reports_recovery_required() {
+        let (home, cli) =
+            claude_home("{\"mcpServers\": {\"kirje\": {\"command\": \"old\", \"args\": []}}}");
+        cli.failing_adds.set(2);
+        let env = environment(home.path(), &cli);
+
+        let error = install(McpClient::ClaudeCode, None, true, &env).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ClientConfigRecoveryRequired);
+        assert!(!error.retryable);
+        let backup = backups(&home.path().join(".claude.json"));
+        assert_eq!(backup.len(), 1);
+        assert!(error.message.contains(backup[0].to_str().unwrap()));
+        assert!(
+            error
+                .message
+                .contains("kirje mcp install --client claude-code --apply")
+        );
+        assert!(stored_claude_entry(home.path()).is_none());
+    }
+
+    #[test]
+    fn claude_code_unverified_add_is_an_error() {
+        let (home, cli) = claude_home("{}");
+        cli.silent_add.set(true);
+        let env = environment(home.path(), &cli);
+        let error = install(McpClient::ClaudeCode, None, true, &env).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ClientCliFailed);
+        assert!(error.message.contains("verified"));
+    }
+
+    #[test]
+    fn claude_code_entry_changed_after_preview_is_a_conflict() {
+        let (home, cli) = claude_home("{}");
+        let env = environment(home.path(), &cli);
+        let path = home.path().join(".claude.json");
+        let mut plan = plan_client(
+            McpConfigOperation::Install,
+            McpClient::ClaudeCode,
+            &path,
+            &env,
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            "{\"mcpServers\": {\"kirje\": {\"command\": \"other\", \"args\": []}}}",
+        )
+        .unwrap();
+        let error = apply_plan(&mut plan, &env).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ClientConfigConflict);
+        assert!(cli.calls.borrow().is_empty());
     }
 
     #[test]
@@ -1678,7 +2230,8 @@ mod tests {
         let path = home.path().join("mcp.json");
         std::fs::write(&path, "{\"changed\": true}").unwrap();
 
-        let error = write_atomically(&path, Some(b"{}"), b"{\"new\": true}").unwrap_err();
+        let error =
+            write_atomically(&path, &path, Some(b"{}"), b"{\"new\": true}", None).unwrap_err();
 
         assert_eq!(error.code, MailErrorCode::ClientConfigConflict);
         assert_eq!(
@@ -1686,6 +2239,202 @@ mod tests {
             "{\"changed\": true}"
         );
         assert_eq!(entries(home.path()), vec!["mcp.json"]);
+    }
+
+    #[test]
+    fn results_keep_the_1x_status_command_and_args_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let cli = FakeClaudeCli::new(false);
+        let env = environment(home.path(), &cli);
+        let path = home.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            "{\"mcpServers\": {\"kirje\": {\"command\": \"user-value\", \"args\": [\"x\"]}}}",
+        )
+        .unwrap();
+
+        let dry_run = run(
+            McpConfigOperation::Install,
+            &McpConfigArgs {
+                client: McpClient::Cursor,
+                config_path: Some(path.clone()),
+                apply: false,
+                dry_run: true,
+            },
+            &env,
+        )
+        .unwrap();
+        let result = &dry_run["results"][0];
+        assert_eq!(result["status"], "dry_run");
+        assert_eq!(result["command"], "/opt/kirje/bin/kirje");
+        assert_eq!(result["args"], serde_json::json!(["mcp", "serve"]));
+        assert_eq!(result["server_name"], "kirje");
+        assert_eq!(result["config_path"], path.to_str().unwrap());
+        assert_eq!(dry_run["success"], true);
+        assert!(!dry_run.to_string().contains("user-value"));
+
+        let applied = install(McpClient::Cursor, Some(path.clone()), true, &env).unwrap();
+        assert_eq!(applied["results"][0]["status"], "updated");
+        assert_eq!(applied["results"][0]["command"], "/opt/kirje/bin/kirje");
+        let again = install(McpClient::Cursor, Some(path.clone()), true, &env).unwrap();
+        assert_eq!(again["results"][0]["status"], "updated");
+        assert_eq!(again["results"][0]["action"], "unchanged");
+
+        let fresh = home.path().join("fresh.json");
+        let created = install(McpClient::Cursor, Some(fresh), true, &env).unwrap();
+        assert_eq!(created["results"][0]["status"], "installed");
+        let removed = uninstall(McpClient::Cursor, Some(path), true, &env).unwrap();
+        assert_eq!(removed["results"][0]["status"], "removed");
+    }
+
+    #[test]
+    fn backups_are_never_overwritten_and_the_preview_names_them() {
+        let home = tempfile::tempdir().unwrap();
+        let cli = FakeClaudeCli::new(false);
+        let env = environment(home.path(), &cli);
+        let path = home.path().join("mcp.json");
+        std::fs::write(&path, "{\"first\": 1}").unwrap();
+
+        let preview = install(McpClient::Cursor, Some(path.clone()), false, &env).unwrap();
+        let planned = PathBuf::from(preview["results"][0]["backup_path"].as_str().unwrap());
+        assert!(!planned.exists());
+        // Occupy the planned name; the write must choose another one.
+        std::fs::write(&planned, "precious").unwrap();
+
+        let report = install(McpClient::Cursor, Some(path.clone()), true, &env).unwrap();
+        let first = PathBuf::from(report["results"][0]["backup_path"].as_str().unwrap());
+        assert_ne!(first, planned);
+        assert_eq!(std::fs::read_to_string(&planned).unwrap(), "precious");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "{\"first\": 1}");
+
+        let before_uninstall = std::fs::read_to_string(&path).unwrap();
+        let report = uninstall(McpClient::Cursor, Some(path.clone()), true, &env).unwrap();
+        let second = PathBuf::from(report["results"][0]["backup_path"].as_str().unwrap());
+        assert_ne!(second, first);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "{\"first\": 1}");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), before_uninstall);
+    }
+
+    #[test]
+    fn a_held_lock_blocks_a_concurrent_writer() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("mcp.json");
+        std::fs::write(&path, "{}").unwrap();
+
+        let lock = ConfigLock::acquire(&path).unwrap();
+        let error = write_atomically(&path, &path, Some(b"{}"), b"{\"new\": 1}", None).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ClientConfigConflict);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        drop(lock);
+
+        write_atomically(&path, &path, Some(b"{}"), b"{\"new\": 1}", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"new\": 1}");
+        assert!(
+            !entries(home.path())
+                .iter()
+                .any(|name| name.ends_with(LOCK_SUFFIX)),
+            "the lock is released"
+        );
+    }
+
+    #[test]
+    fn creating_a_config_never_overwrites_one_that_appeared() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("mcp.json");
+        std::fs::write(&path, "{\"appeared\": true}").unwrap();
+
+        let error = write_atomically(&path, &path, None, b"{}", None).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ClientConfigConflict);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"appeared\": true}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_symbolic_link_is_a_conflict() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("first.json");
+        let second = home.path().join("second.json");
+        std::fs::write(&first, "{}").unwrap();
+        std::fs::write(&second, "{}").unwrap();
+        let link = home.path().join("mcp.json");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let io_path = resolve_link(&link).unwrap();
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+
+        let error =
+            write_atomically(&link, &io_path, Some(b"{}"), b"{\"new\": 1}", None).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ClientConfigConflict);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "{}");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "{}");
+    }
+
+    #[test]
+    fn codex_update_keeps_value_comments() {
+        let home = tempfile::tempdir().unwrap();
+        let cli = FakeClaudeCli::new(false);
+        let env = environment(home.path(), &cli);
+        let path = home.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[mcp_servers.kirje]\ncommand = \"old\" # pinned binary\nargs = [\"x\"] # flags\nenabled = true # keep\n",
+        )
+        .unwrap();
+
+        install(McpClient::Codex, Some(path.clone()), true, &env).unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            updated.contains("command = \"/opt/kirje/bin/kirje\" # pinned binary"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("args = [\"mcp\", \"serve\"] # flags"),
+            "{updated}"
+        );
+        assert!(updated.contains("enabled = true # keep"), "{updated}");
+    }
+
+    #[test]
+    fn entries_with_another_transport_are_refused_not_converted() {
+        let home = tempfile::tempdir().unwrap();
+        let cli = FakeClaudeCli::new(false);
+        let env = environment(home.path(), &cli);
+        for (client, name, content) in [
+            (
+                McpClient::Codex,
+                "config.toml",
+                "[mcp_servers.kirje]\nurl = \"https://example.invalid/mcp\"\n",
+            ),
+            (
+                McpClient::Cursor,
+                "mcp.json",
+                "{\"mcpServers\": {\"kirje\": {\"url\": \"https://example.invalid/mcp\"}}}",
+            ),
+            (
+                McpClient::Cline,
+                "cline.json",
+                "{\"mcpServers\": {\"kirje\": {\"type\": \"sse\", \"command\": \"x\"}}}",
+            ),
+        ] {
+            let path = home.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            for apply in [false, true] {
+                let error = install(client, Some(path.clone()), apply, &env).unwrap_err();
+                assert_eq!(
+                    error.code,
+                    MailErrorCode::ClientConfigUnsupportedEntry,
+                    "{name}"
+                );
+                assert!(!error.message.contains("example.invalid"));
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+            // Uninstall still removes the entry whatever its transport.
+            uninstall(client, Some(path.clone()), true, &env).unwrap();
+        }
     }
 
     #[test]
