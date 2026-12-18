@@ -128,8 +128,13 @@ kirje mcp uninstall --client codex --apply
 ```
 
 Comments and formatting in JSONC and TOML files are kept, a file that cannot be
-parsed is never rewritten, and the previous file is saved as `<file>.kirje.bak`
-before an atomic replace. Claude Code is changed through `claude mcp`.
+parsed is never rewritten, and the previous file is saved as a new
+`<file>.kirje-<UTC timestamp>.bak` (shown in the preview, never overwritten)
+before a locked, atomic replace. Previews never print values from an existing
+entry except the `command` and `args` Kirje writes. Claude Code is changed
+through `claude mcp` and verified afterwards; entries Kirje cannot safely
+rewrite (another transport, or extra fields such as `env`) are refused for
+manual handling.
 
 ---
 

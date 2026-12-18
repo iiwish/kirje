@@ -208,7 +208,14 @@ kirje operation apply <operation-id>
 On macOS the human may instead approve in a native dialog that shows the full
 operation: `kirje operation request-approval <operation-id>` (and
 `kirje send request-approval <plan-id>` for sends). Other platforms return
-`approval_surface_unavailable`.
+`approval_surface_unavailable`. When the dialog cannot show everything (an HTML
+body, or text too long for it), it cannot approve and the command returns
+`approval_review_incomplete`; ask the human to run the terminal command named in
+the error. A send plan id given to an `operation` command, or the reverse,
+returns `operation_kind_mismatch`. With `--apply`, the result's `applied` (kept
+for compatibility) and `apply_attempted` only mean that apply was attempted;
+read `final_status` (for example `sent`, `succeeded`, `failed`, or `ambiguous`)
+to know what happened remotely.
 
 MCP can call `mail_operation_plan`, `mail_operation_status`,
 `mail_operation_list`, `mail_operation_apply`, and `mail_operation_audit`, but
