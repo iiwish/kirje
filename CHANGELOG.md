@@ -4,7 +4,7 @@ All notable changes to Kirje are documented here. The project follows Semantic
 Versioning and uses prerelease versions while the stable 1.0 contract is being
 completed.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-18
 
 ### Breaking
 
