@@ -2,7 +2,8 @@
 
 use kirje_core::MailError;
 use kirje_runtime::{
-    CredentialBackend, CredentialBackendSource, CredentialBackendStatus, CredentialsFileState,
+    CredentialBackend, CredentialBackendSource, CredentialBackendStatus,
+    CredentialMigrationPreflight, CredentialsFileState,
 };
 
 use crate::terminal::{HumanTerminal, confirm_typed, require_human_presence};
@@ -30,6 +31,53 @@ pub fn confirm_backend_migration(
         "Type 'file' to store credentials in a plaintext file: ",
         "file",
         "credential backend confirmation did not match 'file'",
+    )
+}
+
+/// A migration that overwrites or deletes entries already in the target
+/// backend must be confirmed at a terminal. Keychain entries are keyed by
+/// account id only, so such an entry may belong to another Kirje
+/// configuration. Lists account ids, never values.
+///
+/// # Errors
+///
+/// Returns `human_presence_required` outside a terminal, or `invalid_input`
+/// when the confirmation is not `yes`.
+pub fn confirm_target_changes(
+    terminal: &dyn HumanTerminal,
+    to: CredentialBackend,
+    preflight: &CredentialMigrationPreflight,
+) -> Result<(), MailError> {
+    if !preflight.needs_confirmation() {
+        return Ok(());
+    }
+    require_human_presence(
+        terminal,
+        "a credential migration that overwrites or deletes existing target entries",
+    )?;
+    let mut review = format!(
+        "The {} backend already holds credentials that this migration would change.",
+        to.as_str()
+    );
+    if !preflight.target_overwrites.is_empty() {
+        review.push_str("\nOverwritten with the migrated value: ");
+        review.push_str(&preflight.target_overwrites.join(", "));
+    }
+    if !preflight.target_deletions.is_empty() {
+        review.push_str("\nDeleted (no credential in the current backend): ");
+        review.push_str(&preflight.target_deletions.join(", "));
+    }
+    if to == CredentialBackend::Keychain {
+        review.push_str(
+            "\nKeychain entries are shared by every Kirje configuration that uses the same account id.",
+        );
+    }
+    terminal.show(&review);
+    confirm_typed(
+        terminal,
+        "Type 'yes' to overwrite or delete these entries: ",
+        "yes",
+        "credential migration confirmation did not match 'yes'",
     )
 }
 
@@ -92,6 +140,46 @@ mod tests {
 
         let terminal = FakeTerminal::new(true, &["file"]);
         confirm_backend_migration(&terminal, CredentialBackend::File).expect("confirmed");
+    }
+
+    fn preflight(overwrites: &[&str], deletions: &[&str]) -> CredentialMigrationPreflight {
+        CredentialMigrationPreflight {
+            target_overwrites: overwrites.iter().map(|id| (*id).to_owned()).collect(),
+            target_deletions: deletions.iter().map(|id| (*id).to_owned()).collect(),
+            target_identical: Vec::new(),
+            confirmation_required: !overwrites.is_empty() || !deletions.is_empty(),
+        }
+    }
+
+    #[test]
+    fn migration_without_target_changes_needs_no_terminal() {
+        let terminal = FakeTerminal::new(false, &[]);
+        confirm_target_changes(&terminal, CredentialBackend::Keychain, &preflight(&[], &[]))
+            .expect("allowed");
+        assert!(terminal.prompts.borrow().is_empty());
+    }
+
+    #[test]
+    fn overwriting_or_deleting_target_entries_requires_typed_yes_at_a_terminal() {
+        let changes = preflight(&["work"], &["home"]);
+        let terminal = FakeTerminal::new(false, &["yes"]);
+        let error =
+            confirm_target_changes(&terminal, CredentialBackend::Keychain, &changes).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::HumanPresenceRequired);
+        assert!(terminal.prompts.borrow().is_empty());
+
+        let terminal = FakeTerminal::new(true, &["work"]);
+        let error =
+            confirm_target_changes(&terminal, CredentialBackend::Keychain, &changes).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::InvalidInput);
+
+        let terminal = FakeTerminal::new(true, &["yes"]);
+        confirm_target_changes(&terminal, CredentialBackend::Keychain, &changes)
+            .expect("confirmed");
+        let shown = terminal.shown.borrow().join("\n");
+        assert!(shown.contains("Overwritten with the migrated value: work"), "{shown}");
+        assert!(shown.contains("Deleted (no credential in the current backend): home"));
+        assert!(shown.contains("same account id"));
     }
 
     fn status(

@@ -4,6 +4,7 @@ use assert_cmd::Command;
 fn stdio_handshake_is_protocol_clean_and_declares_local_write_safety() {
     let directory = tempfile::tempdir().expect("temp dir");
     let config = directory.path().join("accounts.toml");
+    std::fs::write(&config, "version = 1\ncredential_backend = \"file\"\n").expect("config");
     let index = directory.path().join("index.sqlite3");
     let outbox = directory.path().join("outbox.sqlite3");
     let requests = concat!(
@@ -109,5 +110,9 @@ fn startup_failure_keeps_stdout_empty_and_exits_non_zero() {
         "stdout is reserved for MCP: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(!output.stderr.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("config_read") || stderr.contains("account configuration"),
+        "stderr must explain the configuration error: {stderr}"
+    );
 }

@@ -31,7 +31,8 @@ mod credential_backend;
 
 pub use credential_backend::{
     CredentialBackend, CredentialBackendService, CredentialBackendSource, CredentialBackendStatus,
-    CredentialLock, CredentialMigrationReport, CredentialsFileState, credentials_path_for,
+    CredentialLock, CredentialMigrationPreflight, CredentialMigrationReport, CredentialsFileState,
+    credentials_path_for,
 };
 
 const CONFIG_VERSION: u16 = 1;
