@@ -1,7 +1,9 @@
 //! `kirje secret migrate` and credential-backend diagnostics.
 
 use kirje_core::MailError;
-use kirje_runtime::{CredentialBackend, CredentialBackendSource, CredentialBackendStatus};
+use kirje_runtime::{
+    CredentialBackend, CredentialBackendSource, CredentialBackendStatus, CredentialsFileState,
+};
 
 use crate::terminal::{HumanTerminal, confirm_typed, require_human_presence};
 
@@ -35,6 +37,16 @@ pub fn confirm_backend_migration(
 #[must_use]
 pub fn backend_warnings(status: &CredentialBackendStatus) -> Vec<String> {
     let mut warnings = Vec::new();
+    if status.credentials_file_state == CredentialsFileState::Invalid {
+        let effect = if status.backend == CredentialBackend::File {
+            "credentials cannot be read until it is repaired"
+        } else {
+            "it is not used by the keychain backend"
+        };
+        warnings.push(format!(
+            "the plaintext credentials file exists but is not a valid credentials file ({effect}); repair it from a backup or delete it and re-run `kirje secret set`"
+        ));
+    }
     if status.backend == CredentialBackend::File {
         let reason = match status.source {
             CredentialBackendSource::LegacyFileDetected => {
@@ -92,6 +104,26 @@ mod tests {
             source,
             credentials_file: "/tmp/credentials.toml".to_owned(),
             credentials_file_exists: exists,
+            credentials_file_state: if exists {
+                CredentialsFileState::Accessible
+            } else {
+                CredentialsFileState::Missing
+            },
+        }
+    }
+
+    #[test]
+    fn invalid_credentials_file_always_warns() {
+        for backend in [CredentialBackend::File, CredentialBackend::Keychain] {
+            let mut invalid = status(backend, CredentialBackendSource::Configured, true);
+            invalid.credentials_file_state = CredentialsFileState::Invalid;
+            let warnings = backend_warnings(&invalid);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("not a valid credentials file")),
+                "{warnings:?}"
+            );
         }
     }
 

@@ -469,6 +469,22 @@ fn schema_command_matches_stable_contract_golden() {
 }
 
 fn policy_fixture() -> (tempfile::TempDir, Vec<String>) {
+    fixture_with_account("personal")
+}
+
+/// A fixture whose only account id cannot collide with a real account.
+/// Tests that migrate into the real OS credential store must use it: a
+/// migration makes the target match the source exactly, so a colliding id
+/// would delete a developer's real stored credential.
+fn isolated_credential_fixture() -> (tempfile::TempDir, Vec<String>) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    fixture_with_account(&format!("kirje-test-{}-{nanos}", std::process::id()))
+}
+
+fn fixture_with_account(account_id: &str) -> (tempfile::TempDir, Vec<String>) {
     let directory = tempfile::tempdir().expect("temp dir");
     let common = vec![
         "--config".to_owned(),
@@ -496,7 +512,7 @@ fn policy_fixture() -> (tempfile::TempDir, Vec<String>) {
     Command::cargo_bin("kirje")
         .expect("kirje binary")
         .args(&common)
-        .args(["account", "add", "personal", "agent@163.com"])
+        .args(["account", "add", account_id, "agent@163.com"])
         .assert()
         .success();
     (directory, common)
@@ -619,8 +635,32 @@ fn doctor_reports_the_default_keychain_backend() {
 }
 
 #[test]
-fn legacy_credentials_file_is_kept_reported_and_migratable() {
+fn doctor_reports_an_invalid_credentials_file_as_unavailable() {
     let (directory, common) = policy_fixture();
+    let report = doctor(&common);
+    assert_eq!(report["data"]["credentials_file_state"], "missing");
+
+    std::fs::write(directory.path().join("credentials.toml"), "not = [valid").expect("write");
+    let report = doctor(&common);
+    assert_eq!(report["data"]["credential_backend"], "file");
+    assert_eq!(report["data"]["credentials_file"]["exists"], true);
+    assert_eq!(report["data"]["credentials_file_state"], "invalid");
+    assert_eq!(report["data"]["credential_store_backend_available"], false);
+    let warnings = report["data"]["warnings"].to_string();
+    assert!(
+        warnings.contains("not a valid credentials file"),
+        "{warnings}"
+    );
+
+    std::fs::write(directory.path().join("credentials.toml"), "version = 1\n").expect("write");
+    let report = doctor(&common);
+    assert_eq!(report["data"]["credentials_file_state"], "accessible");
+    assert_eq!(report["data"]["credential_store_backend_available"], true);
+}
+
+#[test]
+fn legacy_credentials_file_is_kept_reported_and_migratable() {
+    let (directory, common) = isolated_credential_fixture();
     let credentials = directory.path().join("credentials.toml");
     std::fs::write(&credentials, "version = 1\n").expect("legacy file");
 

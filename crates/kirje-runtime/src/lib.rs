@@ -20,7 +20,7 @@ use kirje_core::{
 };
 use kirje_local_io::{
     BoundaryError, FileObjectIdentity, ReplaceExpectation, open_existing_regular, open_parent,
-    read_bounded, replace_private,
+    read_bounded, replace_private, replace_private_verified,
 };
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
@@ -31,7 +31,7 @@ mod credential_backend;
 
 pub use credential_backend::{
     CredentialBackend, CredentialBackendService, CredentialBackendSource, CredentialBackendStatus,
-    CredentialMigrationReport, credentials_path_for,
+    CredentialLock, CredentialMigrationReport, CredentialsFileState, credentials_path_for,
 };
 
 const CONFIG_VERSION: u16 = 1;
@@ -504,6 +504,62 @@ impl FileSecretStore {
         Ok(self.read()?.0.credentials.into_keys().collect())
     }
 
+    /// Whether the file is missing, unusable, or a readable credentials file.
+    #[must_use]
+    pub fn state(&self) -> CredentialsFileState {
+        match self.read() {
+            Ok((_, Some(_))) => CredentialsFileState::Accessible,
+            Ok((_, None)) => CredentialsFileState::Missing,
+            Err(_) => CredentialsFileState::Invalid,
+        }
+    }
+
+    /// Atomically replace the file with `doc`. The temporary file is read
+    /// back and must parse to exactly `doc` before it is renamed into place;
+    /// otherwise the existing file, or its absence, is left untouched.
+    fn replace_verified(
+        &self,
+        doc: &CredentialsDocument,
+        identity: Option<FileObjectIdentity>,
+    ) -> Result<(), MailError> {
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|_| secret_store_error())?;
+        }
+        let parent = open_parent(self.path.as_path()).map_err(|_| secret_store_error())?;
+        let serialized = toml::to_string(doc).map_err(|_| secret_store_error())?;
+        let expectation = identity.map_or(ReplaceExpectation::Missing, ReplaceExpectation::Matches);
+        replace_private_verified(&parent, expectation, serialized.as_bytes(), |written| {
+            std::str::from_utf8(written)
+                .ok()
+                .and_then(|text| toml::from_str::<CredentialsDocument>(text).ok())
+                .is_some_and(|parsed| parsed == *doc)
+        })
+        .map_err(|_| secret_store_error())?;
+        Ok(())
+    }
+
+    /// Put back a previous state: `None` removes the file, `Some` rewrites it.
+    fn restore(&self, original: Option<&CredentialsDocument>) -> Result<(), MailError> {
+        match original {
+            None => match fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(secret_store_error()),
+            },
+            Some(document) => {
+                let parent = open_parent(self.path.as_path()).map_err(|_| secret_store_error())?;
+                let serialized = toml::to_string(document).map_err(|_| secret_store_error())?;
+                replace_private(&parent, ReplaceExpectation::Any, serialized.as_bytes())
+                    .map_err(|_| secret_store_error())?;
+                Ok(())
+            }
+        }
+    }
+
     /// Delete the credentials file when it holds no credentials.
     ///
     /// # Errors
@@ -618,7 +674,9 @@ impl KirjeRuntime {
         let index_path = resolve_index_path(custom_config.then_some(path.as_path()), index_path)?;
         let outbox_path =
             resolve_outbox_path(custom_config.then_some(path.as_path()), outbox_path)?;
-        let secrets = CredentialBackendService::local(path.clone()).active_store()?;
+        // Resolve the backend on every credential access so a long-running
+        // MCP server follows `kirje secret migrate` without a restart.
+        let secrets = CredentialBackendService::local(path.clone()).shared_active_store();
         Ok(Self::with_services_and_mutator(
             Arc::new(TomlAccountRepository::new(path)),
             secrets,

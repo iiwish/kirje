@@ -65,7 +65,7 @@ flowchart LR
 1. **Untrusted by Default**: Every email body, subject, header, and attachment is explicitly flagged `"untrusted": true` and HTML-sanitized before reaching the LLM.
 2. **Physical Authority Separation**: The MCP server exposes **zero approval tools**. An agent can draft and stage an immutable `SendPlan` or `OperationPlan` bound to a SHA-256 digest, but cannot approve it.
 3. **Frictionless Human Approval**: Approve plans via a native macOS dialog that shows the full plan (`kirje send request-approval <id> --apply`, `kirje operation request-approval <id>`) or an interactive human terminal (`kirje send approve <id>`).
-4. **OS Credential Store by Default**: Credentials live in the macOS Keychain / Windows Credential Manager / Secret Service. A private `0600` plaintext file is an explicit opt-in that `kirje doctor` always reports; `kirje secret migrate --to keychain|file` moves credentials between backends. Credentials are never passed via CLI flags and never exposed in output.
+4. **OS Credential Store by Default**: Credentials live in the macOS Keychain / Windows Credential Manager / Secret Service. A private `0600` plaintext file is an explicit opt-in that `kirje doctor` always reports. **Exception:** an existing installation that already has a `credentials.toml` and no configured backend keeps using that file until you run `kirje secret migrate --to keychain`; Kirje never migrates silently. `kirje secret migrate --to keychain|file` makes the target hold exactly the source credentials (stale target copies of removed accounts are deleted and listed), verifies every account, and on failure restores the target's previous state. Credentials are never passed via CLI flags and never exposed in output.
 
 ---
 
