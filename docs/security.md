@@ -33,13 +33,32 @@ terminal approval.
 Credentials are stored in exactly one backend. The OS credential store (macOS
 Keychain, Windows Credential Manager, or Secret Service) is the default. A
 private plaintext `credentials.toml` with mode `0600` is used only when the user
-selects `credential_backend = "file"` in the account configuration, or when an
-installation already has that file and no backend is configured; Kirje never
-migrates credentials silently. `kirje doctor` always reports the active backend
-and why it was selected, and warns with a remedy whenever the plaintext file is
-in use. `kirje secret migrate --to keychain|file` copies and verifies every
-credential, records the explicit setting, and then deletes the source copies;
-a failure before the setting is recorded removes the partial copies. Moving to
+selects `credential_backend = "file"` in the account configuration. The one
+exception is an existing installation that already has that file and no backend
+configured: it keeps using the file backend until the user runs
+`kirje secret migrate --to keychain`. Kirje never migrates credentials silently.
+`kirje doctor` always reports the active backend, why it was selected, and
+whether the credentials file is `missing`, `invalid`, or `accessible`; it warns
+with a remedy whenever the plaintext file is in use, and an unparseable file is
+reported as unavailable. The backend is resolved from the configuration on
+every credential access, so a running MCP server follows a migration without a
+restart.
+
+`kirje secret migrate --to keychain|file` holds a cross-process credential lock
+that `secret set` and `secret delete` also take. It reads every source
+credential and every target account's current state first, then makes the
+target hold exactly the source set: values are written and read back, and a
+stale target copy of an account that has no source credential is deleted and
+listed in `target_copies_removed`. A plaintext target file is built in a
+temporary file in the same directory, read back and verified, and only then
+atomically renamed into place. Before the explicit setting is recorded, every
+account is verified against the source snapshot and the source is checked for
+concurrent changes. Any failure before that point undoes only this migration's
+writes, restoring overwritten or deleted target values and the previous
+presence or absence of the credentials file; accounts that could not be
+restored are named in the error, never with values. After the setting is
+recorded, each source copy is deleted only if it still matches the migrated
+value; otherwise it is kept and listed in `source_changed_accounts`. Moving to
 the plaintext file requires typed confirmation at an interactive terminal.
 Credentials are never accepted as positional or flag values and never appear in
 JSON output, logs, or MCP payloads. MCP exposes no credential or backend tools.
