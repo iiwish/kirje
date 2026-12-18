@@ -64,8 +64,8 @@ flowchart LR
 
 1. **默认不可信（Untrusted by Default）**：所有邮件正文、主题、链接与附件均强制标记 `"untrusted": true`，并自动完成 HTML 安全清洗。
 2. **物理权限分离**：MCP 服务端**绝不暴露任何 Approve 工具**。Agent 可以创建带 SHA-256 摘要锁定的发送或操作计划（Plan），但永远无法自行批准。
-3. **低摩擦人机审批**：支持通过 macOS 原生系统弹窗一键审批（`kirje send request-approval <id> --apply`），也支持终端输入 ID 确认（`kirje send approve <id>`）。
-4. **零弹窗 `0600` 私有凭证仓**：凭证保存在严格 `0600` POSIX 权限的私有文件（`credentials.toml`）中——绝不通过命令行参数传递密码，绝不在 stdout 输出凭证，也彻底消除后台 Agent 运行时反复弹出的 macOS 钥匙串密码弹窗。
+3. **低摩擦人机审批**：macOS 原生弹窗展示完整计划内容后一键审批（`kirje send request-approval <id> --apply`、`kirje operation request-approval <id>`），也支持终端输入 ID 确认（`kirje send approve <id>`）。
+4. **默认使用系统凭据库**：凭据默认存进 macOS 钥匙串 / Windows 凭据管理器 / Secret Service。`0600` 明文文件只在用户显式选择时使用，`kirje doctor` 总会报告当前后端；用 `kirje secret migrate --to keychain|file` 在两种后端之间迁移。绝不通过命令行参数传递密码，绝不在输出里出现凭据。
 
 ---
 
