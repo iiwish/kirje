@@ -18,8 +18,8 @@ use kirje_local_io::{
     BoundaryError, open_existing_regular, open_parent, read_bounded, read_stream_bounded,
 };
 use kirje_runtime::{
-    AccountRepository, KeyringSecretStore, KirjeRuntime, TomlAccountRepository, resolve_index_path,
-    resolve_outbox_path,
+    AccountRepository, CredentialBackend, CredentialBackendService, KeyringSecretStore,
+    KirjeRuntime, TomlAccountRepository, resolve_index_path, resolve_outbox_path,
 };
 use secrecy::SecretString;
 use serde::Serialize;
@@ -27,6 +27,7 @@ use serde_json::Value;
 
 mod approval_dialog;
 mod policy_gate;
+mod secret_backend;
 mod terminal;
 
 #[derive(Parser)]
@@ -72,7 +73,7 @@ enum Command {
         #[command(subcommand)]
         command: ProviderCommand,
     },
-    /// Manage credentials through the OS credential store.
+    /// Manage credentials in the active credential backend.
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
@@ -171,6 +172,27 @@ enum SecretCommand {
     Set { account_id: String },
     /// Delete a stored credential after interactive account-bound confirmation.
     Delete { account_id: String },
+    /// Move every credential to another backend and delete the old copies.
+    /// Moving to the plaintext file requires interactive confirmation.
+    Migrate {
+        #[arg(long)]
+        to: BackendArg,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BackendArg {
+    Keychain,
+    File,
+}
+
+impl From<BackendArg> for CredentialBackend {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Keychain => Self::Keychain,
+            BackendArg::File => Self::File,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -513,6 +535,10 @@ struct DoctorReport {
     credential_store: &'static str,
     credential_store_backend_available: bool,
     credential_store_operation_check: &'static str,
+    credential_backend: CredentialBackend,
+    credential_backend_source: kirje_runtime::CredentialBackendSource,
+    credentials_file: FileStatus,
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -758,6 +784,18 @@ fn handle_secret(cli: &Cli, command: &SecretCommand) -> Result<Value, MailError>
                 "stored": false
             }))
         }
+        SecretCommand::Migrate { to } => {
+            let to = CredentialBackend::from(*to);
+            secret_backend::confirm_backend_migration(&terminal::SystemTerminal, to)?;
+            json_value(CredentialBackendService::local(config_path(cli)?).migrate(to)?)
+        }
+    }
+}
+
+fn config_path(cli: &Cli) -> Result<PathBuf, MailError> {
+    match &cli.config {
+        Some(path) => Ok(path.clone()),
+        None => TomlAccountRepository::default_path(),
     }
 }
 
@@ -1584,6 +1622,12 @@ fn doctor_report(
     let index_path = resolve_index_path(custom_config.then_some(path.as_path()), index)?;
     let outbox_path = resolve_outbox_path(custom_config.then_some(path.as_path()), outbox)?;
     let configured_accounts = TomlAccountRepository::new(path.clone()).list()?.len();
+    let backend = CredentialBackendService::local(path.clone()).status()?;
+    let warnings = secret_backend::backend_warnings(&backend);
+    let (credential_store, backend_available) = match backend.backend {
+        CredentialBackend::Keychain => ("os_native", KeyringSecretStore::available()),
+        CredentialBackend::File => ("private_file", true),
+    };
     Ok(DoctorReport {
         name: "kirje",
         version: env!("CARGO_PKG_VERSION"),
@@ -1607,9 +1651,16 @@ fn doctor_report(
             exists: outbox_path.exists(),
             path: outbox_path.display().to_string(),
         },
-        credential_store: "os_native",
-        credential_store_backend_available: KeyringSecretStore::available(),
+        credential_store,
+        credential_store_backend_available: backend_available,
         credential_store_operation_check: "use_secret_set_or_account_status",
+        credential_backend: backend.backend,
+        credential_backend_source: backend.source,
+        credentials_file: FileStatus {
+            path: backend.credentials_file,
+            exists: backend.credentials_file_exists,
+        },
+        warnings,
     })
 }
 
@@ -1640,6 +1691,11 @@ fn schema_report() -> SchemaReport {
                 "secret set|delete <account-id>",
                 "interactive_local_secret_write",
                 "credential presence only",
+            ),
+            command(
+                "secret migrate --to <keychain|file>",
+                "local_secret_backend_migration",
+                "migrated account ids without credential values",
             ),
             command("mailbox list", "remote_read_only", "mailbox metadata"),
             command(

@@ -440,6 +440,7 @@ fn schema_command_matches_stable_contract_golden() {
     assert!(names.contains(&"provider list|show <id-or-domain>"));
     assert!(names.contains(&"account add|list|status|check"));
     assert!(names.contains(&"secret set|delete <account-id>"));
+    assert!(names.contains(&"secret migrate --to <keychain|file>"));
     assert!(names.contains(&"mailbox list"));
     assert!(names.contains(&"message search|read"));
     assert!(names.contains(&"message search-local"));
@@ -594,4 +595,81 @@ fn tightening_policy_needs_no_terminal() {
         .expect("policy set");
     assert!(disabled.status.success());
     assert_eq!(policy_show(&common)["data"]["allow_remote_write"], false);
+}
+
+fn doctor(common: &[String]) -> serde_json::Value {
+    let output = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(common)
+        .args(["doctor"])
+        .output()
+        .expect("doctor");
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).expect("doctor JSON")
+}
+
+#[test]
+fn doctor_reports_the_default_keychain_backend() {
+    let (_directory, common) = policy_fixture();
+    let report = doctor(&common);
+    assert_eq!(report["data"]["credential_backend"], "keychain");
+    assert_eq!(report["data"]["credential_backend_source"], "default");
+    assert_eq!(report["data"]["credentials_file"]["exists"], false);
+    assert_eq!(report["data"]["warnings"], serde_json::json!([]));
+}
+
+#[test]
+fn legacy_credentials_file_is_kept_reported_and_migratable() {
+    let (directory, common) = policy_fixture();
+    let credentials = directory.path().join("credentials.toml");
+    std::fs::write(&credentials, "version = 1\n").expect("legacy file");
+
+    let report = doctor(&common);
+    assert_eq!(report["data"]["credential_backend"], "file");
+    assert_eq!(
+        report["data"]["credential_backend_source"],
+        "legacy_file_detected"
+    );
+    let warnings = report["data"]["warnings"].to_string();
+    assert!(
+        warnings.contains("kirje secret migrate --to keychain"),
+        "{warnings}"
+    );
+
+    let migrated = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["secret", "migrate", "--to", "keychain"])
+        .output()
+        .expect("migrate");
+    assert!(migrated.status.success(), "{migrated:?}");
+    let migrated: serde_json::Value = serde_json::from_slice(&migrated.stdout).expect("JSON");
+    assert_eq!(migrated["data"]["from"], "file");
+    assert_eq!(migrated["data"]["to"], "keychain");
+    assert_eq!(migrated["data"]["credentials_file_removed"], true);
+    assert!(!credentials.exists());
+
+    let report = doctor(&common);
+    assert_eq!(report["data"]["credential_backend"], "keychain");
+    assert_eq!(report["data"]["credential_backend_source"], "configured");
+}
+
+#[test]
+fn migrating_to_plaintext_file_requires_a_human_terminal() {
+    let (directory, common) = policy_fixture();
+    let output = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["secret", "migrate", "--to", "file"])
+        .write_stdin("file\n")
+        .output()
+        .expect("migrate");
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(json["error"]["code"], "human_presence_required");
+    assert!(!directory.path().join("credentials.toml").exists());
+    assert_eq!(
+        doctor(&common)["data"]["credential_backend_source"],
+        "default"
+    );
 }
