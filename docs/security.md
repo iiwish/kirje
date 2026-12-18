@@ -74,6 +74,11 @@ restored are named in the error, never with values. After the setting is
 recorded, each source copy is deleted only if it still matches the migrated
 value; otherwise it is kept and listed in `source_changed_accounts`. Moving to
 the plaintext file requires typed confirmation at an interactive terminal.
+Before any write, a read-only preflight lists target accounts that would be
+overwritten with a different value or deleted; if there are any, the user must
+type `yes` at an interactive terminal, and without a terminal the migration
+fails with `human_presence_required` and changes nothing. The preflight is
+returned in the `preflight` field of the result.
 Credentials are never accepted as positional or flag values and never appear in
 JSON output, logs, or MCP payloads. MCP exposes no credential or backend tools.
 
@@ -151,14 +156,17 @@ backup is a full copy of that client configuration, including other MCP
 servers' settings, with mode `0600`; Kirje keeps the five newest backups per
 configuration and deletes older ones. Claude
 Code changes re-read `~/.claude.json` before and after each `claude mcp` step;
-a failed update restores the previous entry, and if that also fails Kirje
-returns `client_config_recovery_required` with the backup path. The `claude`
+a failed update restores the previous entry when it has the shape Kirje
+writes; an entry Kirje did not write, or a restore that also fails, returns
+`client_config_recovery_required` with the backup path for manual recovery. The `claude`
 command's own output is never forwarded.
 
-The approval dialog treats any direction override, zero-width character, or
-control character (other than line breaks and tabs) as content it cannot show
-faithfully: the review is incomplete and cannot be approved in the dialog. The
-terminal review prints such characters as visible `\u{XXXX}` escapes.
+The approval dialog treats any direction override, zero-width or invisible
+filler character, line or paragraph separator, or control character as content
+it cannot show faithfully (the body may still contain line breaks and tabs):
+the review is incomplete and cannot be approved in the dialog. The terminal
+review prints such characters as visible `\u{XXXX}` escapes and doubles
+literal backslashes so the two cannot be confused.
 
 MCP tools are task-level, narrowly scoped, and annotated with read-only,
 destructive, idempotency, and open-world hints. `mailbox_sync` and draft tools

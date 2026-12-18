@@ -650,7 +650,8 @@ fn doctor(common: &[String]) -> serde_json::Value {
 
 #[test]
 fn doctor_reports_the_default_keychain_backend() {
-    // Status only: no entry is read or written. Without a usable OS store
+    // Status only: doctor reads one fixed, nonexistent probe entry and never
+    // writes. Without a usable OS store
     // (for example Linux CI without Secret Service) doctor reports the
     // backend as unavailable instead of failing.
     let (_directory, common) = keychain_default_fixture();

@@ -300,7 +300,9 @@ fn escape_invisible(value: Value) -> Value {
         Value::String(text) => {
             let mut escaped = String::with_capacity(text.len());
             for character in text.chars() {
-                if is_deceptive_format(character)
+                if character == '\\' {
+                    escaped.push_str("\\\\");
+                } else if is_deceptive_format(character)
                     || (character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
                 {
                     let _ = write!(escaped, "\\u{{{:04X}}}", u32::from(character));
@@ -560,6 +562,18 @@ fn is_deceptive_format(character: char) -> bool {
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
+            | '\u{00AD}'
+            | '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180E}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -820,6 +834,17 @@ mod tests {
         let review = send_terminal_review(&plan("pay\u{202E}fdp", "a\u{200B}b\nc"));
         assert_eq!(review["subject"], "pay\\u{202E}fdp");
         assert_eq!(review["text"], "a\\u{200B}b\nc");
+
+        let literal = send_terminal_review(&plan("pay\\u{202E}fdp", "body"));
+        assert_eq!(literal["subject"], "pay\\\\u{202E}fdp");
+    }
+
+    #[test]
+    fn line_separators_and_invisible_fillers_make_the_review_incomplete() {
+        for subject in ["forged\u{2028}line", "soft\u{00AD}hyphen", "tag\u{E0041}"] {
+            let review = send_review(&plan(subject, "body"), now());
+            assert!(!review.complete, "{subject:?}");
+        }
     }
 
     #[test]

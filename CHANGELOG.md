@@ -28,7 +28,9 @@ completed.
   native macOS approval dialog.
 - `credential_backend = "keychain" | "file"` and
   `kirje secret migrate --to keychain|file`; `kirje doctor` reports the active
-  backend and warns on the plaintext file backend.
+  backend and warns on the plaintext file backend. The migration result
+  includes a `preflight` field listing target accounts it overwrites or
+  deletes.
 - `kirje mcp install` supports Claude Code and Codex, previews changes by
   default, writes only with `--apply`, and `kirje mcp uninstall` removes the
   entry.
@@ -82,7 +84,8 @@ completed.
 - `kirje mcp install` previews show only the values Kirje writes; Claude Code
   entries with extra fields such as `env`, and entries with another transport,
   are refused instead of copied onto a command line or converted; Claude Code
-  changes are verified and restored on failure; `claude` output is no longer
+  changes are verified, and a failed update restores an entry Kirje wrote
+  (other entries are recovered manually from the backup); `claude` output is no longer
   forwarded.
 - The macOS approval dialog passes all plan content through `argv` instead of
   script source, closing an AppleScript injection, and shows To, Cc, Bcc, body,

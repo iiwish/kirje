@@ -1460,7 +1460,7 @@ fn write_backup(path: &Path, bytes: &[u8], preferred: Option<&Path>) -> Result<P
         };
         match temporary.persist_noclobber(&candidate) {
             Ok(_) => {
-                prune_backups(path, KEPT_BACKUPS);
+                prune_backups(path, &candidate, KEPT_BACKUPS);
                 return Ok(candidate);
             }
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1492,9 +1492,11 @@ fn backup_order(path: &Path, candidate: &Path) -> Option<(String, u32)> {
     well_formed.then(|| (stamp.to_owned(), attempt))
 }
 
-/// Keep only the newest `keep` timestamped backups of `path`. Best effort:
-/// a backup that cannot be deleted is left in place.
-fn prune_backups(path: &Path, keep: usize) {
+/// Keep only the newest `keep` timestamped backups of `path`. The backup
+/// just written (`current`) is never deleted, even if a clock change gives it
+/// an older timestamp. Best effort: a backup that cannot be deleted is left in
+/// place.
+fn prune_backups(path: &Path, current: &Path, keep: usize) {
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -1513,8 +1515,9 @@ fn prune_backups(path: &Path, keep: usize) {
     if found.len() <= keep {
         return;
     }
+    found.retain(|(_, candidate)| candidate != current);
     found.sort();
-    let excess = found.len() - keep;
+    let excess = (found.len() + 1).saturating_sub(keep);
     for (_, old) in found.into_iter().take(excess) {
         let _ = std::fs::remove_file(old);
     }
@@ -2199,7 +2202,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_apply_waits_for_the_config_lock() {
+    fn claude_code_apply_refuses_while_the_config_lock_is_held() {
         let (home, cli) = claude_home("{}");
         let env = environment(home.path(), &cli);
         let lock = ConfigLock::acquire(&home.path().join(".claude.json")).unwrap();
@@ -2442,6 +2445,27 @@ mod tests {
         assert_eq!(created["results"][0]["status"], "installed");
         let removed = uninstall(McpClient::Cursor, Some(path), true, &env).unwrap();
         assert_eq!(removed["results"][0]["status"], "removed");
+    }
+
+    #[test]
+    fn pruning_never_deletes_the_backup_just_written() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("mcp.json");
+        // Five backups stamped in the future, then one written after the
+        // clock moved back: it sorts oldest but must survive.
+        for day in 1..=5 {
+            let future = backup_candidate(&path, &format!("2099010{day}T000000Z"), 0);
+            std::fs::write(future, "{}").unwrap();
+        }
+        let current = backup_candidate(&path, "20200101T000000Z", 0);
+        std::fs::write(&current, "{}").unwrap();
+
+        prune_backups(&path, &current, KEPT_BACKUPS);
+
+        assert!(current.exists(), "the new backup is kept");
+        let kept = entries(home.path());
+        assert_eq!(kept.len(), KEPT_BACKUPS, "{kept:?}");
+        assert!(!backup_candidate(&path, "20990101T000000Z", 0).exists());
     }
 
     #[test]
