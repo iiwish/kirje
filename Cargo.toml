@@ -73,4 +73,10 @@ debug = "line-tables-only"
 incremental = false
 
 [profile.release]
+# opt-level stays at the default 3: "s" cut the binary further (7.8 MB vs
+# 10.1 MB) but roughly doubled CPU-bound store and parsing test time.
+# panic stays "unwind": the MCP server turns a panicking tool call into an
+# error through spawn_blocking's JoinError instead of exiting.
+lto = true
+codegen-units = 1
 strip = "symbols"
