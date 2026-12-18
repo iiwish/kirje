@@ -38,6 +38,8 @@ const BACKUP_MARKER: &str = ".kirje-";
 const BACKUP_EXTENSION: &str = ".bak";
 const LOCK_SUFFIX: &str = ".kirje.lock";
 const MAX_BACKUP_ATTEMPTS: u32 = 100;
+/// Timestamped backups kept per configuration file; older ones are deleted.
+const KEPT_BACKUPS: usize = 5;
 /// Keys that select a non-stdio transport in any supported client.
 const REMOTE_TRANSPORT_KEYS: &[&str] = &["url", "serverUrl", "httpUrl"];
 
@@ -849,6 +851,9 @@ fn apply_plan(plan: &mut ClientPlan, environment: &ClientEnvironment<'_>) -> Res
                     "the `claude` command was not found on PATH; install Claude Code first",
                 ));
             }
+            // The same lock file-backed writers take, so two Kirje processes
+            // never interleave `claude mcp` steps on one configuration.
+            let _lock = ConfigLock::acquire(&plan.io_path)?;
             if read_claude_entry(plan)? != plan.current_cli_entry {
                 return Err(changed_since_read(&plan.change.config_path));
             }
@@ -945,15 +950,38 @@ fn planned_entry(plan: &ClientPlan) -> Result<&Value, MailError> {
         .ok_or_else(|| MailError::stable(MailErrorCode::Internal, "planned change has no entry"))
 }
 
+/// Whether `entry` has the `command` and `args` shape Kirje itself writes:
+/// `args` is exactly `mcp serve` and `command` names a `kirje` executable.
+/// Only such an entry is put back on the `claude mcp add-json` command line
+/// during a recovery; any other entry's values stay off the command line.
+fn is_kirje_shaped_entry(entry: &Value) -> bool {
+    let view = EntryView::from_json(entry);
+    view.args.as_deref() == Some(server_args().as_slice())
+        && view.command.as_deref().is_some_and(|command| {
+            Path::new(command)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == SERVER_NAME || name == "kirje.exe")
+        })
+}
+
 fn restore_claude_entry(
     plan: &ClientPlan,
     cli: &dyn ClaudeCli,
     previous: &Value,
 ) -> Result<(), MailError> {
+    let backup = plan.change.backup_path.as_ref().map_or_else(
+        || "no backup was taken".to_owned(),
+        |path| format!("the previous configuration is saved at {}", path.display()),
+    );
+    let restorable = is_kirje_shaped_entry(previous);
     let restored = || -> Result<bool, MailError> {
         let current = read_claude_entry(plan)?;
         if claude_entry_is(current.as_ref(), previous) {
             return Ok(true);
+        }
+        if !restorable {
+            return Ok(false);
         }
         if current.is_some() {
             cli.run(&CLAUDE_REMOVE)?;
@@ -965,10 +993,14 @@ fn restore_claude_entry(
     if restored().unwrap_or(false) {
         return Ok(());
     }
-    let backup = plan.change.backup_path.as_ref().map_or_else(
-        || "no backup was taken".to_owned(),
-        |path| format!("the previous configuration is saved at {}", path.display()),
-    );
+    if !restorable {
+        return Err(MailError::stable(
+            MailErrorCode::ClientConfigRecoveryRequired,
+            format!(
+                "updating the Claude Code \"kirje\" entry failed; the previous entry is not one Kirje writes, so its command and arguments were not passed to the `claude` command line to restore it, and Claude Code may have no kirje server; {backup}. To restore it by hand, quit Claude Code, copy the \"kirje\" object under \"mcpServers\" from the backup into ~/.claude.json, and start Claude Code again; or rerun `kirje mcp install --client claude-code --apply` to use the Kirje entry"
+            ),
+        ));
+    }
     Err(MailError::stable(
         MailErrorCode::ClientConfigRecoveryRequired,
         format!(
@@ -1427,7 +1459,10 @@ fn write_backup(path: &Path, bytes: &[u8], preferred: Option<&Path>) -> Result<P
             _ => backup_candidate(path, &stamp, attempt),
         };
         match temporary.persist_noclobber(&candidate) {
-            Ok(_) => return Ok(candidate),
+            Ok(_) => {
+                prune_backups(path, KEPT_BACKUPS);
+                return Ok(candidate);
+            }
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 temporary = error.file;
             }
@@ -1435,6 +1470,57 @@ fn write_backup(path: &Path, bytes: &[u8], preferred: Option<&Path>) -> Result<P
         }
     }
     Err(write_error(path, "find a free backup name for"))
+}
+
+/// The `(timestamp, attempt)` order key of a Kirje backup of `path`, or
+/// `None` for any other file.
+fn backup_order(path: &Path, candidate: &Path) -> Option<(String, u32)> {
+    let prefix = format!(
+        "{}{BACKUP_MARKER}",
+        path.file_name()?.to_string_lossy()
+    );
+    let name = candidate.file_name()?.to_str()?;
+    let rest = name.strip_prefix(&prefix)?.strip_suffix(BACKUP_EXTENSION)?;
+    let (stamp, attempt) = match rest.split_once('-') {
+        Some((stamp, attempt)) => (stamp, attempt.parse().ok()?),
+        None => (rest, 0),
+    };
+    let well_formed = stamp.len() == 16
+        && stamp.as_bytes()[8] == b'T'
+        && stamp.ends_with('Z')
+        && stamp
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 8 | 15) || byte.is_ascii_digit());
+    well_formed.then(|| (stamp.to_owned(), attempt))
+}
+
+/// Keep only the newest `keep` timestamped backups of `path`. Best effort:
+/// a backup that cannot be deleted is left in place.
+fn prune_backups(path: &Path, keep: usize) {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut found: Vec<((String, u32), PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let candidate = entry.path();
+            backup_order(path, &candidate).map(|order| (order, candidate))
+        })
+        .collect();
+    if found.len() <= keep {
+        return;
+    }
+    found.sort();
+    let excess = found.len() - keep;
+    for (_, old) in found.into_iter().take(excess) {
+        let _ = std::fs::remove_file(old);
+    }
 }
 
 #[cfg(unix)]
@@ -2072,8 +2158,9 @@ mod tests {
 
     #[test]
     fn claude_code_failed_update_restores_and_verifies_the_previous_entry() {
-        let (home, cli) =
-            claude_home("{\"mcpServers\": {\"kirje\": {\"command\": \"old\", \"args\": []}}}");
+        let (home, cli) = claude_home(
+            "{\"mcpServers\": {\"kirje\": {\"command\": \"/usr/local/bin/kirje\", \"args\": [\"mcp\", \"serve\"]}}}",
+        );
         cli.failing_adds.set(1);
         let env = environment(home.path(), &cli);
 
@@ -2081,17 +2168,56 @@ mod tests {
         assert_eq!(error.code, MailErrorCode::ClientCliFailed);
         assert!(error.message.contains("restored"));
         let restored = stored_claude_entry(home.path()).expect("entry restored");
-        assert_eq!(restored["command"], "old");
-        assert_eq!(restored["args"], serde_json::json!([]));
+        assert_eq!(restored["command"], "/usr/local/bin/kirje");
+        assert_eq!(restored["args"], serde_json::json!(["mcp", "serve"]));
         let calls = cli.calls.borrow();
         assert_eq!(calls[0][1], "remove");
         assert_eq!(calls.last().unwrap()[1], "add-json");
     }
 
     #[test]
+    fn claude_code_foreign_previous_entry_is_never_put_on_the_command_line() {
+        let (home, cli) = claude_home(
+            "{\"mcpServers\": {\"kirje\": {\"command\": \"node\", \"args\": [\"server.js\", \"--token\", \"s3cret\"]}}}",
+        );
+        cli.failing_adds.set(1);
+        let env = environment(home.path(), &cli);
+
+        let error = install(McpClient::ClaudeCode, None, true, &env).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ClientConfigRecoveryRequired);
+        assert!(!error.retryable);
+        let backup = backups(&home.path().join(".claude.json"));
+        assert_eq!(backup.len(), 1);
+        assert!(error.message.contains(backup[0].to_str().unwrap()));
+        assert!(error.message.contains("copy the \"kirje\" object"));
+        assert!(!error.message.contains("s3cret"));
+        let calls = cli.calls.borrow();
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.iter().all(|arg| !arg.contains("s3cret"))),
+            "{calls:?}"
+        );
+        assert_eq!(calls.len(), 2, "remove and the failed add only: {calls:?}");
+    }
+
+    #[test]
+    fn claude_code_apply_waits_for_the_config_lock() {
+        let (home, cli) = claude_home("{}");
+        let env = environment(home.path(), &cli);
+        let lock = ConfigLock::acquire(&home.path().join(".claude.json")).unwrap();
+        let error = install(McpClient::ClaudeCode, None, true, &env).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ClientConfigConflict);
+        assert!(cli.calls.borrow().is_empty());
+        drop(lock);
+        install(McpClient::ClaudeCode, None, true, &env).expect("installs after release");
+    }
+
+    #[test]
     fn claude_code_failed_restore_reports_recovery_required() {
-        let (home, cli) =
-            claude_home("{\"mcpServers\": {\"kirje\": {\"command\": \"old\", \"args\": []}}}");
+        let (home, cli) = claude_home(
+            "{\"mcpServers\": {\"kirje\": {\"command\": \"/usr/local/bin/kirje\", \"args\": [\"mcp\", \"serve\"]}}}",
+        );
         cli.failing_adds.set(2);
         let env = environment(home.path(), &cli);
 
@@ -2238,6 +2364,39 @@ mod tests {
             "{\"changed\": true}"
         );
         assert_eq!(entries(home.path()), vec!["mcp.json"]);
+    }
+
+    #[test]
+    fn only_the_newest_five_backups_are_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let cli = FakeClaudeCli::new(false);
+        let env = environment(home.path(), &cli);
+        let path = home.path().join("mcp.json");
+        std::fs::write(&path, "{}").unwrap();
+        let old: Vec<PathBuf> = (0..6)
+            .map(|day| backup_candidate(&path, &format!("2020010{}T000000Z", day + 1), 0))
+            .collect();
+        for backup in &old {
+            std::fs::write(backup, "old").unwrap();
+        }
+        let numbered = backup_candidate(&path, "20200106T000000Z", 1);
+        std::fs::write(&numbered, "old").unwrap();
+        let unrelated = home.path().join("mcp.json.kirje-notes.bak");
+        std::fs::write(&unrelated, "keep").unwrap();
+
+        install(McpClient::Cursor, Some(path.clone()), true, &env).unwrap();
+        let kept: Vec<PathBuf> = backups(&path)
+            .into_iter()
+            .filter(|backup| backup_order(&path, backup).is_some())
+            .collect();
+        assert_eq!(kept.len(), 5, "{kept:?}");
+        assert!(kept.contains(&numbered), "{kept:?}");
+        assert!(kept.contains(&old[5]));
+        assert!(!kept.contains(&old[2]) && !old[2].exists());
+        assert!(old[3].exists());
+        assert!(unrelated.exists(), "non-backup files are never pruned");
+        let newest = kept.iter().find(|backup| !old.contains(backup) && **backup != numbered);
+        assert!(newest.is_some(), "the new backup is kept: {kept:?}");
     }
 
     #[test]
