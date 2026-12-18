@@ -1467,7 +1467,11 @@ impl KirjeRuntime {
         }
     }
 
-    /// Set or update the policy for an account using owner authority.
+    /// Persist the policy for an account.
+    ///
+    /// This service does not check who is asking. Every interface must require
+    /// human presence before persisting a policy that
+    /// [`AccountPolicy::widens`] the current one; MCP exposes no policy writes.
     ///
     /// # Errors
     ///

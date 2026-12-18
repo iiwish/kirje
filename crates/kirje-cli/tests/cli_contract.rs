@@ -323,13 +323,13 @@ fn send_plan_is_local_and_approval_rejects_piped_input() {
         serde_json::from_slice(&rejected_plan.stdout).expect("rej JSON");
     assert_eq!(rej_json["error"]["code"], "unsupported_capability");
 
-    // Enable governed remote write for personal account
-    Command::cargo_bin("kirje")
-        .expect("kirje binary")
-        .args(common)
-        .args(["policy", "enable", "personal"])
-        .assert()
-        .success();
+    // Widening policy requires a human terminal; the operator edits the
+    // private configuration directly in this non-interactive test.
+    let mut document = std::fs::read_to_string(&config)
+        .expect("config")
+        .replace("policies = []\n", "");
+    document.push_str("\n[[policies]]\naccount_id = \"personal\"\nallow_remote_write = true\n");
+    std::fs::write(&config, document).expect("write policy");
 
     let planned = Command::cargo_bin("kirje")
         .expect("kirje binary")
@@ -463,4 +463,130 @@ fn schema_command_matches_stable_contract_golden() {
         .map(|ec| ec["code"].as_i64().expect("code"))
         .collect();
     assert_eq!(codes, vec![0, 1, 2]);
+}
+
+fn policy_fixture() -> (tempfile::TempDir, Vec<String>) {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let common = vec![
+        "--config".to_owned(),
+        directory
+            .path()
+            .join("accounts.toml")
+            .to_str()
+            .expect("config")
+            .to_owned(),
+        "--index".to_owned(),
+        directory
+            .path()
+            .join("index.sqlite3")
+            .to_str()
+            .expect("index")
+            .to_owned(),
+        "--outbox".to_owned(),
+        directory
+            .path()
+            .join("outbox.sqlite3")
+            .to_str()
+            .expect("outbox")
+            .to_owned(),
+    ];
+    Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["account", "add", "personal", "agent@163.com"])
+        .assert()
+        .success();
+    (directory, common)
+}
+
+fn policy_show(common: &[String]) -> serde_json::Value {
+    let output = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(common)
+        .args(["policy", "show", "personal"])
+        .output()
+        .expect("policy show");
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).expect("policy JSON")
+}
+
+#[test]
+fn widening_policy_requires_a_human_terminal() {
+    let (directory, common) = policy_fixture();
+
+    let enable = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["policy", "enable", "personal"])
+        .write_stdin("personal\n")
+        .output()
+        .expect("policy enable");
+    assert_eq!(enable.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&enable.stdout).expect("JSON");
+    assert_eq!(json["error"]["code"], "human_presence_required");
+    assert_eq!(json["error"]["retryable"], false);
+
+    let policy = directory.path().join("policy.json");
+    std::fs::write(
+        &policy,
+        r#"{"account_id":"personal","allow_remote_write":true}"#,
+    )
+    .expect("policy input");
+    let set = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["policy", "set", "personal", "--input"])
+        .arg(&policy)
+        .output()
+        .expect("policy set");
+    assert_eq!(set.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&set.stdout).expect("JSON");
+    assert_eq!(json["error"]["code"], "human_presence_required");
+
+    assert_eq!(policy_show(&common)["data"]["allow_remote_write"], false);
+}
+
+#[test]
+fn tightening_policy_needs_no_terminal() {
+    let (directory, common) = policy_fixture();
+    let config = directory.path().join("accounts.toml");
+    let mut document = std::fs::read_to_string(&config)
+        .expect("config")
+        .replace("policies = []\n", "");
+    document.push_str(
+        "\n[[policies]]\naccount_id = \"personal\"\nallow_remote_write = true\nallowed_operations = [\"set_read\", \"delete\"]\n",
+    );
+    std::fs::write(&config, document).expect("write policy");
+
+    let policy = directory.path().join("policy.json");
+    std::fs::write(
+        &policy,
+        r#"{"account_id":"personal","allow_remote_write":true,"allowed_operations":["set_read"],"max_recipients_per_send":5}"#,
+    )
+    .expect("policy input");
+    let narrowed = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["policy", "set", "personal", "--input"])
+        .arg(&policy)
+        .output()
+        .expect("policy set");
+    assert!(narrowed.status.success(), "{narrowed:?}");
+    let shown = policy_show(&common);
+    assert_eq!(shown["data"]["allowed_operations"], serde_json::json!(["set_read"]));
+
+    std::fs::write(
+        &policy,
+        r#"{"account_id":"personal","allow_remote_write":false}"#,
+    )
+    .expect("policy input");
+    let disabled = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["policy", "set", "personal", "--input"])
+        .arg(&policy)
+        .output()
+        .expect("policy set");
+    assert!(disabled.status.success());
+    assert_eq!(policy_show(&common)["data"]["allow_remote_write"], false);
 }

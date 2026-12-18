@@ -25,6 +25,9 @@ use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::Value;
 
+mod policy_gate;
+mod terminal;
+
 #[derive(Parser)]
 #[command(
     name = "kirje",
@@ -1397,15 +1400,20 @@ fn handle_policy(cli: &Cli, command: &PolicyCommand) -> Result<Value, MailError>
             let mut policy: AccountPolicy =
                 read_json_input(input, MAX_POLICY_INPUT_BYTES, "account policy")?;
             policy.account_id.clone_from(account_id);
-            runtime.set_account_policy(policy.clone())?;
-            json_value(policy)
+            apply_policy_change(&runtime, policy)
         }
         PolicyCommand::Enable { account_id } => {
-            let policy = AccountPolicy::default_governed(account_id);
-            runtime.set_account_policy(policy.clone())?;
-            json_value(policy)
+            apply_policy_change(&runtime, AccountPolicy::default_governed(account_id))
         }
     }
+}
+
+fn apply_policy_change(runtime: &KirjeRuntime, policy: AccountPolicy) -> Result<Value, MailError> {
+    policy.validate()?;
+    let current = runtime.account_policy(&policy.account_id)?;
+    policy_gate::confirm_policy_change(&terminal::SystemTerminal, &current, &policy)?;
+    runtime.set_account_policy(policy.clone())?;
+    json_value(policy)
 }
 
 fn read_json_input<T: BoundedJsonInput>(
