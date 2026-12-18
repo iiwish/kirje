@@ -146,11 +146,19 @@ refused with `client_config_unsupported_entry` for manual handling. File writes
 take an exclusive `.<file>.kirje.lock` beside the target, re-check the content
 and any symbolic-link target under that lock, write a new private
 `<file>.kirje-<UTC timestamp>.bak` backup that never overwrites an existing
-file, and create a missing file without overwriting one that appeared. Claude
+file, and create a missing file without overwriting one that appeared. Each
+backup is a full copy of that client configuration, including other MCP
+servers' settings, with mode `0600`; Kirje keeps the five newest backups per
+configuration and deletes older ones. Claude
 Code changes re-read `~/.claude.json` before and after each `claude mcp` step;
 a failed update restores the previous entry, and if that also fails Kirje
 returns `client_config_recovery_required` with the backup path. The `claude`
 command's own output is never forwarded.
+
+The approval dialog treats any direction override, zero-width character, or
+control character (other than line breaks and tabs) as content it cannot show
+faithfully: the review is incomplete and cannot be approved in the dialog. The
+terminal review prints such characters as visible `\u{XXXX}` escapes.
 
 MCP tools are task-level, narrowly scoped, and annotated with read-only,
 destructive, idempotency, and open-world hints. `mailbox_sync` and draft tools

@@ -274,7 +274,7 @@ pub fn operation_review(
 #[must_use]
 pub fn send_terminal_review(plan: &SendPlan) -> Value {
     let request = &plan.request;
-    serde_json::json!({
+    escape_invisible(serde_json::json!({
         "account_id": request.account_id,
         "to": request.to,
         "cc": request.cc,
@@ -288,7 +288,36 @@ pub fn send_terminal_review(plan: &SendPlan) -> Value {
         "message_id": plan.message_id,
         "attachment_summaries": plan.attachment_summaries,
         "expires_at": plan.expires_at,
-    })
+    }))
+}
+
+/// Make direction overrides, zero-width characters, and control characters
+/// visible as `\u{XXXX}` text in a terminal review instead of letting them
+/// reorder or hide what the reviewer reads. Line breaks and tabs stay as is.
+fn escape_invisible(value: Value) -> Value {
+    use std::fmt::Write as _;
+    match value {
+        Value::String(text) => {
+            let mut escaped = String::with_capacity(text.len());
+            for character in text.chars() {
+                if is_deceptive_format(character)
+                    || (character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+                {
+                    let _ = write!(escaped, "\\u{{{:04X}}}", u32::from(character));
+                } else {
+                    escaped.push(character);
+                }
+            }
+            Value::String(escaped)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(escape_invisible).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, item)| (key, escape_invisible(item)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// Full terminal review of a mailbox operation.
@@ -298,7 +327,7 @@ pub fn send_terminal_review(plan: &SendPlan) -> Value {
 /// See [`mailbox_operation_request`].
 pub fn operation_terminal_review(operation: &OperationRecord) -> Result<Value, MailError> {
     let request = mailbox_operation_request(operation)?;
-    Ok(serde_json::json!({
+    Ok(escape_invisible(serde_json::json!({
         "operation_id": operation.id,
         "kind": operation.kind,
         "account_id": request.account_id,
@@ -307,7 +336,7 @@ pub fn operation_terminal_review(operation: &OperationRecord) -> Result<Value, M
         "destination": request.destination,
         "payload_sha256": operation.payload_sha256,
         "expires_at": operation.expires_at,
-    }))
+    })))
 }
 
 /// Stable error returned after an incomplete review was shown.
@@ -339,7 +368,7 @@ fn finish(
         lines.insert(
             0,
             format!(
-                "⚠ 部分内容已截断或未显示，此弹窗不能批准。请在终端用 `{terminal_command}` 审阅完整内容并批准。\n"
+                "⚠ 部分内容已截断、未显示，或含不可见字符/控制字符，此弹窗不能批准。请在终端用 `{terminal_command}` 审阅完整内容并批准。\n"
             ),
         );
     }
@@ -537,6 +566,12 @@ fn is_deceptive_format(character: char) -> bool {
 /// One display line: control characters become spaces so a field cannot
 /// forge additional dialog lines.
 fn single_line(value: &str, state: &mut Completeness) -> String {
+    if value
+        .chars()
+        .any(|character| is_deceptive_format(character) || character.is_control())
+    {
+        state.omit();
+    }
     let cleaned: String = value
         .chars()
         .filter(|character| !is_deceptive_format(*character))
@@ -558,6 +593,12 @@ fn single_line(value: &str, state: &mut Completeness) -> String {
 /// Bounded multi-line body. The truncation notice reflects only whether this
 /// body was cut, by line count or by characters.
 fn body(value: &str, state: &mut Completeness) -> String {
+    if value.chars().any(|character| {
+        is_deceptive_format(character)
+            || (character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    }) {
+        state.omit();
+    }
     let cleaned: String = value
         .replace("\r\n", "\n")
         .chars()
@@ -755,6 +796,30 @@ mod tests {
             .collect();
         let plan = SendPlan::create(request, now()).expect("plan");
         assert!(!send_review(&plan, now()).complete);
+    }
+
+    #[test]
+    fn hidden_or_control_characters_make_the_dialog_review_incomplete() {
+        for (subject, text) in [
+            ("invoice\u{202E}fdp.exe", "body"),
+            ("zero\u{200B}width", "body"),
+            ("subject", "body with \u{2066}isolate\u{2069}"),
+            ("subject", "body with \u{1B}[31m escape"),
+        ] {
+            let review = send_review(&plan(subject, text), now());
+            assert!(!review.complete, "{subject:?} / {text:?}");
+            assert!(review.message.contains("不可见字符"));
+            assert_eq!(review.approve_label, TERMINAL_REVIEW_LABEL);
+        }
+        let review = send_review(&plan("plain", "line one\nline\ttwo\r\n"), now());
+        assert!(review.complete, "line breaks and tabs stay approvable");
+    }
+
+    #[test]
+    fn terminal_review_shows_hidden_characters_as_visible_escapes() {
+        let review = send_terminal_review(&plan("pay\u{202E}fdp", "a\u{200B}b\nc"));
+        assert_eq!(review["subject"], "pay\\u{202E}fdp");
+        assert_eq!(review["text"], "a\\u{200B}b\nc");
     }
 
     #[test]

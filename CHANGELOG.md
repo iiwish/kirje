@@ -6,6 +6,22 @@ completed.
 
 ## [Unreleased]
 
+### Breaking
+
+- `kirje mcp install` no longer writes by default. Without `--apply` it
+  returns a preview with `status: "dry_run"`; scripts that relied on the 1.0
+  default must add `--apply`.
+
+### Upgrade Notes
+
+- `max_send_bytes` stored by 1.0 (`10485760`) is now enforced. Sends whose
+  estimated size exceeds it are rejected with `resource_limit`; raise the limit
+  with `kirje policy set` in an interactive terminal if needed.
+- Keychain entries are keyed by account id only. Several Kirje configurations
+  that use the same account id share one credential, and
+  `kirje secret migrate` asks for terminal confirmation before it overwrites or
+  deletes such entries.
+
 ### Added
 
 - `kirje operation request-approval` shows governed mailbox operations in the

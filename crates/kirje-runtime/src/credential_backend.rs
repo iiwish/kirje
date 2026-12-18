@@ -319,28 +319,7 @@ impl CredentialBackendService {
             .collect();
 
         if from == to {
-            if status.source != CredentialBackendSource::Configured {
-                self.repository.set_credential_backend(to)?;
-            }
-            let source = self.store(from);
-            let mut without = Vec::new();
-            for id in &configured_ids {
-                if !source.contains(id)? {
-                    without.push(id.clone());
-                }
-            }
-            return Ok(CredentialMigrationReport {
-                from,
-                to,
-                changed: false,
-                migrated_accounts: Vec::new(),
-                accounts_without_credential: without,
-                source_cleanup_failed: Vec::new(),
-                credentials_file_removed: false,
-                target_copies_removed: Vec::new(),
-                source_changed_accounts: Vec::new(),
-                preflight: CredentialMigrationPreflight::default(),
-            });
+            return self.keep_backend(to, status.source, &configured_ids);
         }
 
         let source = self.store(from);
@@ -392,29 +371,7 @@ impl CredentialBackendService {
             // Roll back only when the configuration provably does not select
             // the target; otherwise keep both copies so it never points at an
             // empty backend.
-            return Err(match self.repository.credential_backend() {
-                Ok(Some(current)) if current == to => MailError::new(
-                    error.code,
-                    format!(
-                        "{}; the configuration nevertheless selects the {} backend now, which holds every migrated credential (verified); the {} copies were kept and not deleted. Run `kirje doctor` to confirm, then remove the old copies yourself",
-                        error.message,
-                        to.as_str(),
-                        from.as_str()
-                    ),
-                    false,
-                ),
-                Ok(_) => self.rollback(target.as_ref(), undo, error),
-                Err(_) => MailError::new(
-                    error.code,
-                    format!(
-                        "{}; the configuration could not be re-read, so nothing was rolled back: the {} backend holds every migrated credential (verified) and the {} copies were kept. Run `kirje doctor` to see which backend is active",
-                        error.message,
-                        to.as_str(),
-                        from.as_str()
-                    ),
-                    false,
-                ),
-            });
+            return Err(self.persist_failure(target.as_ref(), undo, error, from, to));
         }
 
         let mut cleanup_failed = Vec::new();
@@ -518,6 +475,75 @@ impl CredentialBackendService {
             Ok(())
         } else {
             Err(verification_error())
+        }
+    }
+
+    /// Report for a migration to the backend already in use: record an
+    /// implicit choice explicitly and change nothing else.
+    fn keep_backend(
+        &self,
+        to: CredentialBackend,
+        source_kind: CredentialBackendSource,
+        configured_ids: &BTreeSet<String>,
+    ) -> Result<CredentialMigrationReport, MailError> {
+        if source_kind != CredentialBackendSource::Configured {
+            self.repository.set_credential_backend(to)?;
+        }
+        let source = self.store(to);
+        let mut without = Vec::new();
+        for id in configured_ids {
+            if !source.contains(id)? {
+                without.push(id.clone());
+            }
+        }
+        Ok(CredentialMigrationReport {
+            from: to,
+            to,
+            changed: false,
+            migrated_accounts: Vec::new(),
+            accounts_without_credential: without,
+            source_cleanup_failed: Vec::new(),
+            credentials_file_removed: false,
+            target_copies_removed: Vec::new(),
+            source_changed_accounts: Vec::new(),
+            preflight: CredentialMigrationPreflight::default(),
+        })
+    }
+
+    /// Error for a backend setting write that reported failure. The write may
+    /// have landed anyway, so roll back only when the configuration provably
+    /// does not select the target; otherwise keep both copies so it never
+    /// points at an empty backend.
+    fn persist_failure(
+        &self,
+        target: &dyn SecretStore,
+        undo: TargetUndo,
+        error: MailError,
+        from: CredentialBackend,
+        to: CredentialBackend,
+    ) -> MailError {
+        match self.repository.credential_backend() {
+            Ok(Some(current)) if current == to => MailError::new(
+                error.code,
+                format!(
+                    "{}; the configuration nevertheless selects the {} backend now, which holds every migrated credential (verified); the {} copies were kept and not deleted. Run `kirje doctor` to confirm, then remove the old copies yourself",
+                    error.message,
+                    to.as_str(),
+                    from.as_str()
+                ),
+                false,
+            ),
+            Ok(_) => self.rollback(target, undo, error),
+            Err(_) => MailError::new(
+                error.code,
+                format!(
+                    "{}; the configuration could not be re-read, so nothing was rolled back: the {} backend holds every migrated credential (verified) and the {} copies were kept. Run `kirje doctor` to see which backend is active",
+                    error.message,
+                    to.as_str(),
+                    from.as_str()
+                ),
+                false,
+            ),
         }
     }
 

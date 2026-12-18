@@ -22,7 +22,7 @@
 ### 2.1 向前与向后兼容性
 - **增量字段兼容**：在 1.x 期间，任何新增的输出字段均作为可选字段（Optional Fields）提供，不得破坏既有解析器。
 - **输入参数校验**：所有外部输入（CLI 参数、JSON 输入、MCP 参数）必须经过有界严格校验，超长或结构不符的内容在解析前即刻被拦截（退出码 2 或 `invalid_input`）。
-- **稳定错误码**：错误目录中的枚举编码（如 `unsupported_capability`, `send_plan_state`, `secret_missing` 等）保持语义不变，且重试元数据（`retryable: bool`）严格遵循错误类型的确定性判定。
+- **稳定错误码**：错误目录中的枚举编码（如 `unsupported_capability`, `send_plan_state`, `secret_missing` 等）保持语义不变，且重试元数据（`retryable: bool`）严格遵循错误类型的确定性判定。邮箱操作的过期与状态错误沿用统一账本的 `send_plan_state` 编码。
 - **废弃周期**：任何计划废弃的接口必须至少提前一个次版本（Minor Release）进行文档公告与报警，严禁未通知即下线。
 
 ### 2.1.1 1.x 增补字段与错误码（Unreleased）
