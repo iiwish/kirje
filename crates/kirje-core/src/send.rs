@@ -249,6 +249,43 @@ impl SendRequest {
             .map(SendAttachment::summary)
             .collect()
     }
+
+    /// Estimate the size in bytes of the message this request sends.
+    ///
+    /// This is the quantity `max_send_bytes` limits. It is the sum of the
+    /// UTF-8 bytes of the subject, every recipient name and address, the
+    /// `In-Reply-To` and `References` ids, the text and HTML bodies, each
+    /// attachment's filename and MIME type, and each attachment's base64
+    /// content as it is transmitted. MIME boundaries, header names, line
+    /// folding, and transfer-encoding expansion of the bodies are not counted,
+    /// so the final MIME message is somewhat larger than this estimate. The
+    /// same estimate is checked when a plan is created and again when it is
+    /// applied, so both phases agree.
+    #[must_use]
+    pub fn estimated_message_bytes(&self) -> u64 {
+        let addresses = self
+            .to
+            .iter()
+            .chain(&self.cc)
+            .chain(&self.bcc)
+            .map(|address| address.email.len() + address.name.as_deref().map_or(0, str::len));
+        let ids = self
+            .in_reply_to
+            .iter()
+            .chain(&self.references)
+            .map(String::len);
+        let attachments = self.attachments.iter().map(|attachment| {
+            attachment.filename.len() + attachment.mime_type.len() + attachment.content_base64.len()
+        });
+        let bodies = self.subject.len()
+            + self.text.as_deref().map_or(0, str::len)
+            + self.html.as_deref().map_or(0, str::len);
+        let total = addresses
+            .chain(ids)
+            .chain(attachments)
+            .fold(bodies, usize::saturating_add);
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
 }
 
 fn validate_address(address: &MailAddress) -> Result<(), MailError> {

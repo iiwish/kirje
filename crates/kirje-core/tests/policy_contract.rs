@@ -1,4 +1,7 @@
-use kirje_core::{AccountPolicy, MailError, MailErrorCode, MailOperationKind};
+use kirje_core::{
+    AccountPolicy, MailAddress, MailError, MailErrorCode, MailOperationKind, SendAttachment,
+    SendRequest, SentFilingPolicy,
+};
 
 fn read_only() -> AccountPolicy {
     AccountPolicy::default_read_only("work")
@@ -98,9 +101,111 @@ fn human_presence_and_approval_surface_codes_are_stable_and_not_retryable() {
             MailErrorCode::ApprovalSurfaceUnavailable,
             "approval_surface_unavailable",
         ),
+        (
+            MailErrorCode::OperationKindMismatch,
+            "operation_kind_mismatch",
+        ),
+        (
+            MailErrorCode::ApprovalReviewIncomplete,
+            "approval_review_incomplete",
+        ),
+        (
+            MailErrorCode::ClientConfigUnsupportedEntry,
+            "client_config_unsupported_entry",
+        ),
+        (
+            MailErrorCode::ClientConfigRecoveryRequired,
+            "client_config_recovery_required",
+        ),
     ] {
         assert_eq!(code.to_string(), name);
         assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{name}\""));
         assert!(!MailError::new(code, "bounded", true).retryable);
     }
+}
+
+#[test]
+fn narrowing_a_domain_rule_to_one_mailbox_in_that_domain_is_not_widening() {
+    let mut domain = governed();
+    domain.recipient_allowlist = vec!["@example.org".to_owned()];
+
+    for narrower in ["alice@example.org", " Alice@EXAMPLE.org ", "@example.org"] {
+        let mut single = domain.clone();
+        single.recipient_allowlist = vec![narrower.to_owned()];
+        assert!(!single.widens(&domain), "{narrower} is inside @example.org");
+    }
+
+    let mut bare_domain = governed();
+    bare_domain.recipient_allowlist = vec!["example.org".to_owned()];
+    let mut single = bare_domain.clone();
+    single.recipient_allowlist = vec!["bob@example.org".to_owned()];
+    assert!(!single.widens(&bare_domain));
+
+    for wider in [
+        "alice@example.net",
+        "alice@sub.example.org",
+        "@sub.example.org",
+    ] {
+        let mut other = domain.clone();
+        other.recipient_allowlist = vec![wider.to_owned()];
+        assert!(other.widens(&domain), "{wider} is outside @example.org");
+    }
+
+    let mut exact = governed();
+    exact.recipient_allowlist = vec!["alice@example.org".to_owned()];
+    assert!(
+        domain.widens(&exact),
+        "a domain rule covers more than one mailbox"
+    );
+}
+
+fn send_request(text: &str, attachment_base64: Option<&str>) -> SendRequest {
+    SendRequest {
+        account_id: "work".to_owned(),
+        to: vec![MailAddress {
+            name: None,
+            email: "to@example.org".to_owned(),
+        }],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "s".to_owned(),
+        text: Some(text.to_owned()),
+        html: None,
+        in_reply_to: Vec::new(),
+        references: Vec::new(),
+        attachments: attachment_base64
+            .map(|content| SendAttachment {
+                filename: "a.bin".to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+                content_base64: content.to_owned(),
+            })
+            .into_iter()
+            .collect(),
+        filing_policy: SentFilingPolicy::default(),
+    }
+}
+
+#[test]
+fn max_send_bytes_is_enforced_on_the_estimated_message_size() {
+    let request = send_request(&"x".repeat(1_000), Some("aGVsbG8gd29ybGQ="));
+    let estimate = request.estimated_message_bytes();
+    assert!(
+        estimate >= 1_000 + 16,
+        "estimate counts body and encoded attachment"
+    );
+
+    let mut policy = governed();
+    policy.max_send_bytes = Some(estimate);
+    policy.check_send(&request).expect("exactly at the limit");
+
+    policy.max_send_bytes = Some(estimate - 1);
+    let error = policy.check_send(&request).unwrap_err();
+    assert_eq!(error.code, MailErrorCode::ResourceLimit);
+    assert!(!error.retryable);
+
+    policy.max_send_bytes = None;
+    policy.check_send(&request).expect("no limit");
+
+    // Multi-byte text counts UTF-8 bytes, not characters.
+    assert!(send_request("邮件", None).estimated_message_bytes() >= 6);
 }
