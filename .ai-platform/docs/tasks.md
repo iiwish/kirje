@@ -5,12 +5,8 @@ Completed phases are `001-agent-first-bootstrap`, `002-read-only-mvp`,
 `003-local-sync-index`, `004-provider-registry`, `005-governed-send`, and
 `006-agent-mail-operations`.
 
-The active program is `007-stable-v1-program`. Its product boundary and
-accelerated technical plan/work graph are Confirmed. T109 and its T202C2
-account-create checkpoint are Accepted at production commit `94f3495`. The
-current implementation checkpoint is T110 authority lifecycle completion.
-Its first bounded T202C3 challenge-issuance checkpoint is reviewed at commit
-`daf22a0`; transition execution remains next.
+Program `007-stable-v1-program` delivered `v1.0.0`. The milestone plan is
+[roadmap.md](roadmap.md); the active milestone is M1, Kirje 1.1 CLI hardening.
 
 ## T100: Govern The Next Product Phase
 
@@ -38,7 +34,7 @@ Its first bounded T202C3 challenge-issuance checkpoint is reviewed at commit
 
 ## T101: Deliver Kirje 1.0 Through Incremental Checkpoints
 
-- Status: Running
+- Status: Complete
 - Priority: P0
 - Story / Requirement: US-001-US-006, SFR-001-SFR-007, FR-001-FR-032,
   NFR-001-NFR-008

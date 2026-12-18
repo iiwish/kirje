@@ -1,7 +1,9 @@
 # AGENTS.md
 
-Kirje is a local-first email CLI and MCP server designed for AI agents. It is
-not a desktop application and must not acquire a graphical UI.
+Kirje is a local-first email gateway for AI agents: a CLI, an MCP server, and an
+optional native desktop companion for account setup, agent connection,
+approval, policy, and audit. It is never a general-purpose mail client: no
+inbox reader, composer, or embedded LLM.
 
 ## Product Contract
 
@@ -12,7 +14,8 @@ not a desktop application and must not acquire a graphical UI.
 - Require plan/approve/apply for sending and destructive operations.
 - Never accept secrets as command-line arguments or emit secrets in output.
 - Never guess endpoints, folders, or remote provider semantics.
-- Keep CLI and MCP behavior backed by the same application services.
+- Keep CLI, MCP, and desktop behavior backed by the same application services;
+  no surface implements mailbox logic independently.
 - Keep machine output versioned, structured, bounded, and stable.
 
 ## Commands
@@ -37,6 +40,9 @@ cargo run -p kirje-cli -- mcp serve
 - `crates/kirje-store`: transactional SQLite envelope index and sync cursors.
 - `crates/kirje-cli`: the `kirje` binary and JSON command envelope.
 - `crates/kirje-mcp`: typed MCP tools using the core contract.
+- `apps/kirje-desktop` (planned): GPUI desktop companion. It links
+  `kirje-runtime` directly, contains no mailbox behavior of its own, and is the
+  graphical approval surface.
 - `skills/kirje`: the distributable Agent Skill.
 - `docs`: human and agent operational documentation.
 - `.ai-platform`: canonical product and delivery contracts.
