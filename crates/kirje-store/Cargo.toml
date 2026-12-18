@@ -8,26 +8,15 @@ repository.workspace = true
 description = "Transactional SQLite message index for Kirje"
 publish = false
 
-[features]
-default = []
-test-support = []
-
 [dependencies]
 chrono.workspace = true
-directories.workspace = true
-fs4.workspace = true
-getrandom.workspace = true
 kirje-core.workspace = true
-kirje-credential.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
-ed25519-dalek.workspace = true
-syn = { workspace = true, features = ["visit"] }
 tempfile.workspace = true
 
 [lints]

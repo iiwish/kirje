@@ -4,13 +4,15 @@
 
 - Status: Confirmed
 - Product: Kirje
-- Updated: 2026-08-27
+- Updated: 2026-12-18
 
 ## Definition
 
-Kirje is a local-first email CLI and MCP server designed from the first command
-for AI agents. It gives agents a deterministic, provider-neutral, and governed
-interface to existing IMAP, SMTP, and JMAP mailboxes.
+Kirje is a local-first email gateway for AI agents. A CLI and an MCP server give
+agents a deterministic, provider-neutral, and governed interface to existing
+IMAP and SMTP mailboxes. A native desktop companion gives the human owner
+account setup, agent connection, approval, policy, and audit. Mail itself stays
+in the user's existing mail client.
 
 ## Users
 
@@ -58,11 +60,13 @@ a Kirje service.
 
 ## Current Exclusions
 
-- Graphical UI or Tauri runtime.
+- Mail-client UI: inbox list, reader, composer, or rich-text editing.
+- WebView-based desktop runtimes (Tauri, Electron, Wails).
 - Hosted mailboxes, relay, or control plane.
 - Embedded LLM inference.
-- Background sync, full historical backfill, body indexing, semantic search,
-  and attachment execution.
+- Background sync outside the desktop companion schedule, full historical
+  backfill, body indexing, semantic search, and attachment execution.
+- JMAP and OAuth2 until a dedicated adapter ships.
 - Permanent deletion, `EXPUNGE`, bulk mutation, scheduled send, automatic
   ambiguous-state retry, and JMAP mailbox mutation.
 

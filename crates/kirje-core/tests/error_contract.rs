@@ -1,9 +1,4 @@
-use chrono::{TimeZone as _, Utc};
-use kirje_core::{
-    AccountId, GovernedOperationAuthorization, GovernedOperationStatus, MailError, MailErrorCode,
-    OperationAuthorizationState, OperationId, SensitiveAction, Sha256Digest,
-};
-use uuid::Uuid;
+use kirje_core::{MailError, MailErrorCode};
 
 const SECURITY_ERROR_NAMES: &[&str] = &[
     "account_already_exists",
@@ -64,61 +59,5 @@ fn security_error_catalog_and_retryability_are_stable() {
         assert!(!code.retryable_by_default());
         assert!(!MailError::stable(code, "bounded diagnostic").retryable);
         assert!(!MailError::new(code, "bounded diagnostic", true).retryable);
-    }
-}
-
-#[test]
-fn operation_authorization_projection_uses_governed_states_without_private_material() {
-    let projection = GovernedOperationAuthorization {
-        contract_version: "kirje.operation-authorization.v1".to_owned(),
-        operation_id: OperationId::try_from(
-            Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap(),
-        )
-        .unwrap(),
-        account_id: AccountId::try_from(
-            Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
-        )
-        .unwrap(),
-        action: SensitiveAction::SendSubmit,
-        status: GovernedOperationStatus::AuthorizationRequired,
-        authorization_state: OperationAuthorizationState::Pending,
-        manifest_sha256: Sha256Digest::from_bytes([0x20; 32]),
-        challenge_id: Some(Sha256Digest::from_bytes([0x10; 32])),
-        receipt_id: None,
-        expires_at: Some(Utc.with_ymd_and_hms(2027, 1, 15, 8, 15, 0).unwrap()),
-    };
-
-    let value = serde_json::to_value(&projection).unwrap();
-    let object = value.as_object().unwrap();
-    assert_eq!(object.get("status").unwrap(), "authorization_required");
-    assert_eq!(object.get("authorization_state").unwrap(), "pending");
-    let mut invalid_operation = value.clone();
-    invalid_operation["operation_id"] = serde_json::json!("op-0001");
-    assert!(
-        serde_json::from_value::<GovernedOperationAuthorization>(invalid_operation).is_err(),
-        "arbitrary operation identifiers must not deserialize"
-    );
-    let schema =
-        serde_json::to_value(schemars::schema_for!(GovernedOperationAuthorization)).unwrap();
-    let operation_schema = &schema["properties"]["operation_id"];
-    let operation_format = operation_schema["format"].as_str().or_else(|| {
-        operation_schema["$ref"]
-            .as_str()
-            .and_then(|reference| reference.rsplit('/').next())
-            .and_then(|name| schema["$defs"][name]["format"].as_str())
-    });
-    assert_eq!(operation_format, Some("uuid"));
-    for forbidden in [
-        "signature",
-        "proof",
-        "nonce",
-        "public_key",
-        "private_key",
-        "credential",
-        "locator",
-        "manifest_base64url",
-        "signing_payload",
-    ] {
-        assert!(!object.keys().any(|key| key.contains(forbidden)));
     }
 }

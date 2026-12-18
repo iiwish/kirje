@@ -6,8 +6,9 @@ use std::{
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use kirje_core::{
     Draft, DraftStatus, MAX_DRAFTS, MAX_OPERATION_LIMIT, MAX_SEND_PLAN_LIMIT, MailError,
-    MailErrorCode, OperationEvent, OperationLedger, OperationRecord, OperationStatus, Outbox,
-    SendPlan, SendPlanStatus, SendPlanSummary, SendReceipt, SendRequest, digest_json,
+    MailErrorCode, MailOperationKind, OperationEvent, OperationLedger, OperationRecord,
+    OperationStatus, Outbox, SendPlan, SendPlanStatus, SendPlanSummary, SendReceipt, SendRequest,
+    digest_json,
 };
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
@@ -87,6 +88,7 @@ impl SqliteOutbox {
     }
 
     #[cfg(not(unix))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
     fn secure_files(&self) -> Result<(), MailError> {
         Ok(())
     }
@@ -153,13 +155,29 @@ impl Outbox for SqliteOutbox {
     }
 
     fn approve(&self, plan_id: &str, now: DateTime<Utc>) -> Result<SendPlan, MailError> {
-        self.approve_operation(plan_id, now)
-            .and_then(|operation| send_plan_from_operation(&operation))
+        operation_transition(
+            self,
+            plan_id,
+            now,
+            LedgerKind::Send,
+            OperationStatus::Planned,
+            OperationStatus::Approved,
+            true,
+        )
+        .and_then(|operation| send_plan_from_operation(&operation))
     }
 
     fn claim(&self, plan_id: &str, now: DateTime<Utc>) -> Result<SendPlan, MailError> {
-        self.claim_operation(plan_id, now)
-            .and_then(|operation| send_plan_from_operation(&operation))
+        operation_transition(
+            self,
+            plan_id,
+            now,
+            LedgerKind::Send,
+            OperationStatus::Approved,
+            OperationStatus::Applying,
+            false,
+        )
+        .and_then(|operation| send_plan_from_operation(&operation))
     }
 
     fn mark_sent(&self, plan_id: &str, receipt: SendReceipt) -> Result<SendPlan, MailError> {
@@ -340,6 +358,7 @@ impl OperationLedger for SqliteOutbox {
             self,
             operation_id,
             now,
+            LedgerKind::Mailbox,
             OperationStatus::Planned,
             OperationStatus::Approved,
             true,
@@ -355,6 +374,7 @@ impl OperationLedger for SqliteOutbox {
             self,
             operation_id,
             now,
+            LedgerKind::Mailbox,
             OperationStatus::Approved,
             OperationStatus::Applying,
             false,
@@ -614,10 +634,39 @@ impl OperationLedger for SqliteOutbox {
     }
 }
 
+/// The ledger kinds an approval or apply transition accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LedgerKind {
+    /// A `send` plan.
+    Send,
+    /// A governed mailbox mutation such as `set_read` or `move`.
+    Mailbox,
+}
+
+impl LedgerKind {
+    fn accepts(self, kind: &str) -> bool {
+        match self {
+            Self::Send => kind == "send",
+            Self::Mailbox => MailOperationKind::from_ledger_kind(kind).is_some(),
+        }
+    }
+
+    const fn mismatch_message(self) -> &'static str {
+        match self {
+            Self::Send => "record is not a send plan; use the `operation` commands for it",
+            Self::Mailbox => {
+                "record is not a mailbox operation; use the `send` commands for send plans"
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn operation_transition(
     ledger: &SqliteOutbox,
     operation_id: &str,
     now: DateTime<Utc>,
+    expected_kind: LedgerKind,
     from: OperationStatus,
     to: OperationStatus,
     approve: bool,
@@ -633,6 +682,13 @@ fn operation_transition(
     if existing.kind == "draft" {
         return Err(state_error(
             "drafts do not participate in approval or apply transitions",
+        ));
+    }
+    if !expected_kind.accepts(&existing.kind) {
+        return Err(MailError::new(
+            MailErrorCode::OperationKindMismatch,
+            expected_kind.mismatch_message(),
+            false,
         ));
     }
     if existing.status != from {
@@ -1086,6 +1142,7 @@ fn secure_created_directory(path: &Path, created: bool) -> Result<(), MailError>
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn secure_created_directory(_path: &Path, _created: bool) -> Result<(), MailError> {
     Ok(())
 }

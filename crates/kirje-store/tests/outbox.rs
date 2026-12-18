@@ -412,3 +412,52 @@ fn outbox_files_are_private_and_symbolic_links_are_rejected() {
         MailErrorCode::InvalidInput
     );
 }
+
+fn planned_mailbox_operation(outbox: &SqliteOutbox) -> kirje_core::OperationRecord {
+    let (payload_json, payload_sha256) = digest_json(&mailbox_operation()).expect("payload");
+    let operation = operation_record(
+        Uuid::new_v4().to_string(),
+        "set_read",
+        "personal".to_owned(),
+        payload_json,
+        payload_sha256,
+        Utc.with_ymd_and_hms(2026, 8, 26, 12, 0, 0).unwrap(),
+    );
+    outbox.create_operation(&operation).expect("create")
+}
+
+#[test]
+fn mailbox_operation_approval_refuses_a_send_plan_and_keeps_it_planned() {
+    let (_directory, outbox, plan) = fixture();
+    let now = plan.created_at + Duration::minutes(1);
+
+    let error = outbox.approve_operation(&plan.id, now).unwrap_err();
+    assert_eq!(error.code, MailErrorCode::OperationKindMismatch);
+    assert!(!error.retryable);
+    let error = outbox.claim_operation(&plan.id, now).unwrap_err();
+    assert_eq!(error.code, MailErrorCode::OperationKindMismatch);
+
+    let unchanged = outbox.get(&plan.id, now).expect("read").expect("plan");
+    assert_eq!(unchanged.status, SendPlanStatus::Planned);
+    assert!(unchanged.approved_at.is_none());
+    assert_eq!(outbox.audit(&plan.id, 20).expect("audit").len(), 1);
+}
+
+#[test]
+fn send_approval_refuses_a_mailbox_operation_and_keeps_it_planned() {
+    let (_directory, outbox, _plan) = fixture();
+    let operation = planned_mailbox_operation(&outbox);
+    let now = operation.created_at + Duration::minutes(1);
+
+    let error = outbox.approve(&operation.id, now).unwrap_err();
+    assert_eq!(error.code, MailErrorCode::OperationKindMismatch);
+    let error = outbox.claim(&operation.id, now).unwrap_err();
+    assert_eq!(error.code, MailErrorCode::OperationKindMismatch);
+
+    let unchanged = outbox
+        .get_operation(&operation.id, now)
+        .expect("read")
+        .expect("operation");
+    assert_eq!(unchanged.status, OperationStatus::Planned);
+    assert!(unchanged.approved_at.is_none());
+}

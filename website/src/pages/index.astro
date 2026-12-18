@@ -76,7 +76,7 @@ import Layout from '../layouts/Layout.astro';
           <div class="pt-1">
             <div class="flex items-center gap-2 mb-2 text-xs font-mono">
               <button type="button" class="install-tab px-2.5 py-1 rounded-md bg-zinc-800 text-white cursor-pointer transition-colors" data-cmd="cargo install --git https://github.com/iiwish/kirje kirje-cli" data-i18n data-zh="1. Cargo 安装" data-en="1. Install via Cargo">1. Cargo 安装</button>
-              <button type="button" class="install-tab px-2.5 py-1 rounded-md text-zinc-400 hover:text-white cursor-pointer transition-colors" data-cmd="kirje mcp install --client all" data-i18n data-zh="2. 一键接入客户端" data-en="2. Auto-Config MCP">2. 一键接入客户端</button>
+              <button type="button" class="install-tab px-2.5 py-1 rounded-md text-zinc-400 hover:text-white cursor-pointer transition-colors" data-cmd="kirje mcp install --client all --apply" data-i18n data-zh="2. 一键接入客户端" data-en="2. Auto-Config MCP">2. 一键接入客户端</button>
               <button type="button" class="install-tab px-2.5 py-1 rounded-md text-zinc-400 hover:text-white cursor-pointer transition-colors" data-cmd="kirje message triage --account personal --pretty" data-i18n data-zh="3. 智能早报" data-en="3. Inbox Triage">3. 智能早报</button>
             </div>
             <div class="flex items-center justify-between px-4 py-3 rounded-xl bg-zinc-900/90 border border-white/10 shadow-lg shadow-black/50">
@@ -399,8 +399,8 @@ kirje account check personal --pretty</pre>
         <div class="bento-card rounded-2xl p-6">
           <div class="text-xs font-mono text-emerald-400 mb-2">STEP 03 · ONE-CLICK MCP</div>
           <h3 class="font-semibold text-white mb-2.5" data-i18n data-zh="自动写入 AI 客户端配置" data-en="Auto-Install into AI Clients">自动写入 AI 客户端配置</h3>
-          <pre class="p-3.5 rounded-xl bg-black/60 border border-white/5 text-xs font-mono text-zinc-300 overflow-x-auto">kirje mcp install --client claude-desktop
-kirje mcp install --client cursor</pre>
+          <pre class="p-3.5 rounded-xl bg-black/60 border border-white/5 text-xs font-mono text-zinc-300 overflow-x-auto">kirje mcp install --client claude-desktop --apply
+kirje mcp install --client cursor --apply</pre>
         </div>
 
         <div class="bento-card rounded-2xl p-6">

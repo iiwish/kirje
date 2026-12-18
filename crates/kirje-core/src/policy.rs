@@ -5,6 +5,12 @@ use crate::{
     MailError, MailErrorCode, MailOperationKind, MailboxOperationRequest, SendRequest, digest_json,
 };
 
+/// Default `max_send_bytes`: the base64-encoded maximum attachment total
+/// (`MAX_TOTAL_ATTACHMENT_BYTES`, about 10.7 MiB) plus room for bodies and
+/// headers, so a default policy never rejects a request the input limits
+/// accept.
+pub const DEFAULT_MAX_SEND_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountPolicy {
@@ -46,7 +52,7 @@ impl AccountPolicy {
             recipient_allowlist: Vec::new(),
             mailbox_allowlist: Vec::new(),
             max_recipients_per_send: Some(50),
-            max_send_bytes: Some(10 * 1024 * 1024),
+            max_send_bytes: Some(DEFAULT_MAX_SEND_BYTES),
         }
     }
 
@@ -66,8 +72,52 @@ impl AccountPolicy {
             recipient_allowlist: Vec::new(),
             mailbox_allowlist: Vec::new(),
             max_recipients_per_send: Some(50),
-            max_send_bytes: Some(10 * 1024 * 1024),
+            max_send_bytes: Some(DEFAULT_MAX_SEND_BYTES),
         }
+    }
+
+    /// Return whether replacing `current` with `self` grants any permission
+    /// that `current` does not.
+    ///
+    /// Widening includes enabling remote writes, permitting an additional
+    /// operation, recipient rule, or mailbox, and raising or removing a limit.
+    /// Empty operation and allowlist sets mean "unrestricted", and `None`
+    /// limits mean "unlimited". A policy with remote writes disabled grants no
+    /// remote permission and therefore never widens. Callers must require human
+    /// presence before persisting a widening change.
+    #[must_use]
+    pub fn widens(&self, current: &Self) -> bool {
+        if !self.allow_remote_write {
+            return false;
+        }
+        if !current.allow_remote_write {
+            return true;
+        }
+        let operations_widen = restriction_widens(
+            &self.allowed_operations,
+            &current.allowed_operations,
+            |candidate, existing| candidate == existing,
+        );
+        let recipients_widen = restriction_widens(
+            &self.recipient_allowlist,
+            &current.recipient_allowlist,
+            |candidate, existing| {
+                RecipientRule::parse(existing).covers(&RecipientRule::parse(candidate))
+            },
+        );
+        let mailboxes_widen = restriction_widens(
+            &self.mailbox_allowlist,
+            &current.mailbox_allowlist,
+            |candidate, existing| candidate.eq_ignore_ascii_case(existing),
+        );
+        operations_widen
+            || recipients_widen
+            || mailboxes_widen
+            || limit_widens(
+                self.max_recipients_per_send.map(u64::from),
+                current.max_recipients_per_send.map(u64::from),
+            )
+            || limit_widens(self.max_send_bytes, current.max_send_bytes)
     }
 
     /// Compute the immutable SHA256 digest of this policy.
@@ -85,7 +135,8 @@ impl AccountPolicy {
     /// # Errors
     ///
     /// Returns [`MailErrorCode::UnsupportedCapability`] if remote write is disabled or a recipient is forbidden,
-    /// or [`MailErrorCode::ResourceLimit`] if recipient count exceeds limits.
+    /// or [`MailErrorCode::ResourceLimit`] if the recipient count or the
+    /// [`SendRequest::estimated_message_bytes`] exceed the policy limits.
     pub fn check_send(&self, request: &SendRequest) -> Result<(), MailError> {
         if !self.allow_remote_write {
             return Err(MailError::new(
@@ -111,21 +162,27 @@ impl AccountPolicy {
             ));
         }
 
+        if let Some(limit) = self.max_send_bytes {
+            let estimated = request.estimated_message_bytes();
+            if estimated > limit {
+                return Err(MailError::new(
+                    MailErrorCode::ResourceLimit,
+                    format!(
+                        "send request is about {estimated} bytes, exceeding the policy limit of {limit} bytes"
+                    ),
+                    false,
+                ));
+            }
+        }
+
         if !self.recipient_allowlist.is_empty() {
             let all_recipients = request.to.iter().chain(&request.cc).chain(&request.bcc);
 
             for recipient in all_recipients {
-                let email = recipient.email.to_ascii_lowercase();
-                let allowed = self.recipient_allowlist.iter().any(|allowed_rule| {
-                    let rule = allowed_rule.trim().to_ascii_lowercase();
-                    if rule.starts_with('@') {
-                        email.ends_with(&rule)
-                    } else if rule.contains('@') {
-                        email == rule
-                    } else {
-                        email.ends_with(&format!("@{rule}"))
-                    }
-                });
+                let allowed = self
+                    .recipient_allowlist
+                    .iter()
+                    .any(|rule| RecipientRule::parse(rule).matches(&recipient.email));
 
                 if !allowed {
                     return Err(MailError::new(
@@ -203,5 +260,72 @@ impl AccountPolicy {
         }
 
         Ok(())
+    }
+}
+
+/// One recipient allowlist entry, normalized exactly as enforcement reads it.
+///
+/// `@domain` and a bare `domain` both admit every address whose text ends with
+/// `@domain`; any other value containing `@` admits that exact address. All
+/// comparisons are ASCII case-insensitive after trimming.
+enum RecipientRule {
+    /// Admits addresses ending with this suffix, which starts with `@`.
+    Suffix(String),
+    /// Admits exactly this address.
+    Exact(String),
+}
+
+impl RecipientRule {
+    fn parse(rule: &str) -> Self {
+        let rule = rule.trim().to_ascii_lowercase();
+        if rule.starts_with('@') {
+            Self::Suffix(rule)
+        } else if rule.contains('@') {
+            Self::Exact(rule)
+        } else {
+            Self::Suffix(format!("@{rule}"))
+        }
+    }
+
+    fn matches(&self, email: &str) -> bool {
+        let email = email.to_ascii_lowercase();
+        match self {
+            Self::Suffix(suffix) => email.ends_with(suffix.as_str()),
+            Self::Exact(exact) => email == *exact,
+        }
+    }
+
+    /// Whether every address `other` admits is also admitted by `self`.
+    fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Suffix(outer), Self::Suffix(inner)) => inner.ends_with(outer.as_str()),
+            (Self::Suffix(_), Self::Exact(address)) => self.matches(address),
+            (Self::Exact(outer), Self::Exact(inner)) => outer == inner,
+            (Self::Exact(_), Self::Suffix(_)) => false,
+        }
+    }
+}
+
+/// An empty restriction set means "unrestricted". A candidate set widens the
+/// current one when it lifts the restriction or adds an item not already
+/// permitted.
+fn restriction_widens<T>(candidate: &[T], current: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
+    if current.is_empty() {
+        return false;
+    }
+    if candidate.is_empty() {
+        return true;
+    }
+    candidate
+        .iter()
+        .any(|item| !current.iter().any(|existing| same(item, existing)))
+}
+
+/// `None` means "unlimited".
+fn limit_widens(candidate: Option<u64>, current: Option<u64>) -> bool {
+    match (candidate, current) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(candidate), Some(current)) => candidate > current,
     }
 }

@@ -6,8 +6,6 @@ use crate::{MailError, MailErrorCode, Sha256Digest};
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 pub const MAX_OPERATION_INPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_SEND_OR_DRAFT_INPUT_BYTES: usize = 24 * 1024 * 1024;
-pub const MAX_AUTHORIZATION_PROOF_BYTES: usize = 4 * 1024;
-pub const MAX_AUTHORIZATION_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_READ_SCRATCH_BYTES: usize = 64 * 1024;
 pub const MAX_JSON_NESTING_DEPTH: usize = 32;
 pub const MAX_JSON_RPC_ID_BYTES: usize = 128;

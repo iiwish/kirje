@@ -7,18 +7,16 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-mod account;
-mod authorization;
 mod bounded;
+mod digest;
 mod input;
 mod mail;
 mod operation;
 mod policy;
 mod send;
 
-pub use account::*;
-pub use authorization::*;
 pub use bounded::*;
+pub use digest::*;
 pub use input::*;
 pub use mail::*;
 pub use operation::*;

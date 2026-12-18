@@ -4,7 +4,7 @@
   <p><strong>为 AI Agent 而生的安全、本地优先邮件引擎（CLI &amp; MCP Server）</strong></p>
   <p>
     让 Claude Desktop、Cursor、Zed 与自主 Agent 安全接管你的真实邮箱。<br />
-    零云端中继 · 彻底免疫 Prompt 注入 · 原生适配 163 / QQ / Gmail / 企业 IMAP
+    零云端中继 · 发信删信须人工审批 · 原生适配 163 / QQ / Gmail / 企业 IMAP
   </p>
 
   <p>
@@ -16,6 +16,7 @@
   </p>
 
   <p>
+    <a href="https://kirje.app">官网 (kirje.app)</a> •
     <a href="#-30-秒极速上手">快速上手</a> •
     <a href="#-安全防线与架构设计">安全防线</a> •
     <a href="#-为什么选择-kirje">核心对比</a> •
@@ -35,10 +36,10 @@
 
 | 核心维度 | **Kirje (Rust 本地引擎)** | 开源简易 IMAP MCP | 云端托管 Agent 邮箱 |
 | :--- | :--- | :--- | :--- |
-| **防 Prompt 注入拦截** | ✅ **不可变 Plan → Approve → Apply** | ❌ 无防线，LLM 可直接发信/删信 | ❌ 仅 API Key 鉴权 |
+| **防 Prompt 注入越权** | ✅ **不可变 Plan → 人工 Approve → Apply** | ❌ 无防线，LLM 可直接发信/删信 | ❌ 仅 API Key 鉴权 |
 | **数据隐私与控制权** | ✅ **100% 本地运行，零云端中继** | ✅ 本地运行 | ❌ 邮件全量经过第三方云端 |
 | **接管已有主力邮箱** | ✅ **直接接入存量个人/企业邮箱** | ✅ 支持部分 | ❌ 仅能分配新域名地址 |
-| **凭证隔离与弹窗体验** | ✅ **`0600` 私有文件存储（零弹窗）** | ❌ 密码明文写在 MCP JSON 中 | 云端 API Token |
+| **凭证隔离** | ✅ **默认存系统凭据库，不进 Agent 进程** | ❌ 密码明文写在 MCP JSON 中 | 云端 API Token |
 | **国内邮箱握手适配** | ✅ **原生修复 RFC 2971 & Coremail** | ❌ 163 / QQ 经常连接被拒 | — 不适用 |
 | **上下文 Token 优化** | ✅ **HTML 清洗脱水 + 一键早报分类** | ❌ 原始 HTML 极易撑爆上下文 | 部分支持 |
 
@@ -63,8 +64,8 @@ flowchart LR
 
 1. **默认不可信（Untrusted by Default）**：所有邮件正文、主题、链接与附件均强制标记 `"untrusted": true`，并自动完成 HTML 安全清洗。
 2. **物理权限分离**：MCP 服务端**绝不暴露任何 Approve 工具**。Agent 可以创建带 SHA-256 摘要锁定的发送或操作计划（Plan），但永远无法自行批准。
-3. **低摩擦人机审批**：支持通过 macOS 原生系统弹窗一键审批（`kirje send request-approval <id> --apply`），也支持终端输入 ID 确认（`kirje send approve <id>`）。
-4. **零弹窗 `0600` 私有凭证仓**：凭证保存在严格 `0600` POSIX 权限的私有文件（`credentials.toml`）中——绝不通过命令行参数传递密码，绝不在 stdout 输出凭证，也彻底消除后台 Agent 运行时反复弹出的 macOS 钥匙串密码弹窗。
+3. **低摩擦人机审批**：macOS 原生弹窗展示完整计划内容后一键审批（`kirje send request-approval <id> --apply`、`kirje operation request-approval <id>`），也支持终端输入 ID 确认（`kirje send approve <id>`）。
+4. **默认使用系统凭据库**：凭据默认存进 macOS 钥匙串 / Windows 凭据管理器 / Secret Service。`0600` 明文文件只在用户显式选择时使用，`kirje doctor` 总会报告当前后端。**例外**：已有 `credentials.toml` 且未配置后端的旧安装会继续使用这个文件，直到你手动运行 `kirje secret migrate --to keychain`；Kirje 不会静默迁移。`kirje secret migrate --to keychain|file` 让目标后端与源后端完全一致（已删除账户在目标里的历史副本会被清理并列出），逐个校验，失败时恢复目标后端原有状态。绝不通过命令行参数传递密码，绝不在输出里出现凭据。
 
 ---
 
@@ -101,7 +102,7 @@ kirje account discover you@163.com --pretty
 # 在本地保存账号配置（不含密钥）
 kirje account add personal you@163.com
 
-# 交互式加密写入授权码（写入 0600 私有仓，零系统弹窗）
+# 在终端交互输入授权码（默认存入系统凭据库）
 kirje secret set personal
 
 # 验证 TLS 连通性与 IMAP/SMTP 握手认证
@@ -110,16 +111,23 @@ kirje account check personal --pretty
 
 ### 3. 一键接入主流 AI 客户端
 
-告别手动翻找 JSON 配置文件，一条命令自动配置 Claude Desktop、Cursor、Zed 与 Cline：
+不用手动改配置文件。Kirje 支持 Claude Desktop、Claude Code、Codex、Cursor、Zed
+和 Cline。每条命令默认只预览，加 `--apply` 才写入：
 
 ```bash
-# 为指定客户端注入 MCP 配置
-kirje mcp install --client claude-desktop
-kirje mcp install --client cursor
+# 先预览，再写入
+kirje mcp install --client claude-code
+kirje mcp install --client claude-code --apply
 
-# 或者一次性扫描并配置全部主流客户端（可加 --dry-run 预览）
-kirje mcp install --client all
+# 对检测到的全部客户端预览或写入
+kirje mcp install --client all --apply
+
+# 移除 kirje 配置项
+kirje mcp uninstall --client codex --apply
 ```
+
+JSONC 和 TOML 文件里的注释与格式会保留；解析失败的文件不会被改写；写入前把原文件
+存为 `<文件名>.kirje.bak`，再原子替换。Claude Code 通过 `claude mcp` 命令修改。
 
 ---
 
@@ -182,8 +190,7 @@ Kirje 共提供 **26 个任务级 MCP 工具**：
 ```text
 crates/
 ├── kirje-core        # 服务商中立的领域契约、安全边界、早报分类与邮箱预设
-├── kirje-protocol    # IMAP / SMTP / JMAP 协议适配器（含 RFC 2971 与 Coremail 修复）
-├── kirje-credential  # 0600 私有文件凭证仓与系统钥匙串抽象
+├── kirje-protocol    # IMAP / SMTP 协议适配器（含 RFC 2971 与 Coremail 修复）
 ├── kirje-local-io    # 安全原子文件读写与路径/软链接防护
 ├── kirje-store       # 事务级 SQLite 元数据索引、游标与统一操作账本
 ├── kirje-runtime     # 驱动 CLI 与 MCP 的统一应用服务层

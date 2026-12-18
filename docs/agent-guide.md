@@ -61,6 +61,17 @@ kirje account check personal
 credential or place one in an argument. A human can remove it with `secret
 delete personal`, which requires typing the exact account id.
 
+Credentials go to the OS credential store by default. `kirje doctor` reports
+`credential_backend` and warns when a plaintext `credentials.toml` is in use;
+the human can run `kirje secret migrate --to keychain` to move it. Migrating to
+the plaintext file requires the human's typed confirmation.
+
+Policy that widens agent permissions (`policy enable`, or `policy set` that
+enables remote writes, adds operations or allowlist entries, or raises limits)
+requires the human at an interactive terminal and returns
+`human_presence_required` otherwise. Do not try to work around it; ask the
+human to run the command.
+
 ## Read A Mailbox
 
 Use server-returned mailbox names and scoped message references exactly:
@@ -193,6 +204,18 @@ kirje operation show <operation-id>
 kirje operation approve <operation-id>
 kirje operation apply <operation-id>
 ```
+
+On macOS the human may instead approve in a native dialog that shows the full
+operation: `kirje operation request-approval <operation-id>` (and
+`kirje send request-approval <plan-id>` for sends). Other platforms return
+`approval_surface_unavailable`. When the dialog cannot show everything (an HTML
+body, or text too long for it), it cannot approve and the command returns
+`approval_review_incomplete`; ask the human to run the terminal command named in
+the error. A send plan id given to an `operation` command, or the reverse,
+returns `operation_kind_mismatch`. With `--apply`, the result's `applied` (kept
+for compatibility) and `apply_attempted` only mean that apply was attempted;
+read `final_status` (for example `sent`, `succeeded`, `failed`, or `ambiguous`)
+to know what happened remotely.
 
 MCP can call `mail_operation_plan`, `mail_operation_status`,
 `mail_operation_list`, `mail_operation_apply`, and `mail_operation_audit`, but

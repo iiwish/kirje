@@ -3,7 +3,7 @@
 ## Metadata
 
 - Status: Confirmed
-- Updated: 2026-08-30
+- Updated: 2026-12-18
 
 ## Decisions
 
@@ -81,11 +81,31 @@ implicit TLS or mandatory STARTTLS. The adapter remains behind Kirje's
 provider-neutral `MailSender` port; the send state machine is independent of
 the SMTP library.
 
-### No Desktop Compatibility Layer
+### Native GPUI Desktop Companion
 
-The archived desktop repository is a source of protocol knowledge and sanitized
-tests, not an architecture to preserve. React, Tauri, and desktop lifecycle code
-are not migrated.
+The desktop companion is a native Rust application built on GPUI and
+gpui-component, with no browser engine. It links `kirje-runtime` directly, so
+approval correctness lives in the same code as the operation ledger. GPUI and
+gpui-component versions are pinned and upgraded deliberately. Tray, system
+notification, OS user verification, and credential storage use dedicated
+platform crates (`tray-icon`, `robius-authentication`, `keyring`). The app
+bundles the `kirje` binary so agents keep launching `kirje mcp serve` over stdio
+whether or not the app runs. Slint is the fallback if GPUI blocks Windows
+delivery.
+
+The archived desktop repository remains a source of protocol knowledge and
+sanitized tests only; its React and Tauri code is not migrated.
+
+### Owner Authorization Outside The Current Code
+
+The current code contains no owner-authorization signatures, no authority
+SQLite store, and no signed credential-cleanup lifecycle. No CLI, MCP, or
+runtime entry point used them. Approval in the CLI remains the interactive
+human-presence surface. Signed approval for the desktop companion is a separate
+implementation built on platform security hardware (Secure Enclave, TPM, or the
+platform equivalent) through OS user verification. The earlier Ed25519
+implementation, its authority store, and its tests are available from git
+history at commit `aadd0df` and earlier.
 
 ### Incremental V1 Checkpoints
 

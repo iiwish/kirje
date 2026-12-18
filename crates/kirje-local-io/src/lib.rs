@@ -267,13 +267,50 @@ pub fn replace_private(
     expected: ReplaceExpectation,
     bytes: &[u8],
 ) -> Result<FileObjectIdentity, BoundaryError> {
-    replace_private_inner(parent, expected, bytes, || {})
+    replace_private_inner(parent, expected, bytes, |_| true, || {})
+}
+
+/// Like [`replace_private`], but the synchronized temporary file is read back
+/// and passed to `verify` before it is renamed into place. When `verify`
+/// returns `false` the destination is left untouched and an
+/// [`io::ErrorKind::InvalidData`] error is returned.
+///
+/// # Errors
+///
+/// Rejects linked destinations, stale compare-and-swap identities, and
+/// temporary contents that fail verification.
+pub fn replace_private_verified(
+    parent: &OpenedParent,
+    expected: ReplaceExpectation,
+    bytes: &[u8],
+    verify: impl FnOnce(&[u8]) -> bool,
+) -> Result<FileObjectIdentity, BoundaryError> {
+    replace_private_inner(parent, expected, bytes, verify, || {})
+}
+
+/// Exclusive advisory lock on a private lock file, released when dropped.
+#[derive(Debug)]
+pub struct PrivateLock {
+    _file: std::fs::File,
+}
+
+/// Block until an exclusive advisory lock on the parent's final component is
+/// held. The lock file is created private (`0600` on Unix) and must be a
+/// regular file, never a link. Locks are shared by every process that opens
+/// the same path.
+///
+/// # Errors
+///
+/// Rejects linked or non-regular lock files and reports I/O failures.
+pub fn lock_private(parent: &OpenedParent) -> Result<PrivateLock, BoundaryError> {
+    acquire_lock(parent, &parent.final_component).map(|file| PrivateLock { _file: file })
 }
 
 fn replace_private_inner(
     parent: &OpenedParent,
     expected: ReplaceExpectation,
     bytes: &[u8],
+    verify: impl FnOnce(&[u8]) -> bool,
     before_commit: impl FnOnce(),
 ) -> Result<FileObjectIdentity, BoundaryError> {
     let _replace_lock = acquire_replace_lock(parent)?;
@@ -285,6 +322,20 @@ fn replace_private_inner(
     let result = (|| {
         file.write_all(bytes).map_err(BoundaryError::Io)?;
         file.sync_all().map_err(BoundaryError::Io)?;
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let reopened = parent
+            .dir
+            .open_with(&temporary_name, &options)
+            .map_err(BoundaryError::Io)?;
+        let mut reopened = opened_regular(reopened)?;
+        let written = read_bounded(&mut reopened, bytes.len())?;
+        if !verify(&written) {
+            return Err(BoundaryError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "written file did not verify",
+            )));
+        }
         verify_expectation(parent, expected)?;
         before_commit();
         parent
@@ -302,6 +353,10 @@ fn replace_private_inner(
 }
 
 fn acquire_replace_lock(parent: &OpenedParent) -> Result<std::fs::File, BoundaryError> {
+    acquire_lock(parent, OsStr::new(REPLACE_LOCK_NAME))
+}
+
+fn acquire_lock(parent: &OpenedParent, name: &OsStr) -> Result<std::fs::File, BoundaryError> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -316,8 +371,8 @@ fn acquire_replace_lock(parent: &OpenedParent) -> Result<std::fs::File, Boundary
     }
     let file = parent
         .dir
-        .open_with(REPLACE_LOCK_NAME, &options)
-        .map_err(|error| map_open_error(&parent.dir, OsStr::new(REPLACE_LOCK_NAME), error))?;
+        .open_with(name, &options)
+        .map_err(|error| map_open_error(&parent.dir, name, error))?;
     if !file.metadata().map_err(BoundaryError::Io)?.is_file() {
         return Err(BoundaryError::NotRegularFile);
     }
@@ -351,6 +406,7 @@ fn sync_parent(parent: &OpenedParent) -> Result<(), BoundaryError> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 const fn sync_parent(_parent: &OpenedParent) -> Result<(), BoundaryError> {
     // Windows does not provide a portable directory fsync operation. The
     // temporary file itself is durable before the atomic replacement.
@@ -555,6 +611,7 @@ mod tests {
                 &parent,
                 ReplaceExpectation::Matches(original),
                 b"first",
+                |_| true,
                 || {
                     at_commit_tx.send(()).expect("signal first commit");
                     release_rx.recv().expect("release first commit");
@@ -578,6 +635,54 @@ mod tests {
             Err(BoundaryError::IdentityMismatch)
         ));
         second.join().expect("second join");
+    }
+
+    #[test]
+    fn failed_verification_leaves_the_destination_untouched() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("credentials.toml");
+        let parent = open_parent(&path).expect("parent");
+        let error =
+            replace_private_verified(&parent, ReplaceExpectation::Missing, b"new", |_| false)
+                .unwrap_err();
+        assert!(
+            matches!(error, BoundaryError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData)
+        );
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("list")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .count(),
+            0,
+            "temporary file must be removed"
+        );
+
+        let mut seen = Vec::new();
+        replace_private_verified(&parent, ReplaceExpectation::Missing, b"new", |bytes| {
+            seen.extend_from_slice(bytes);
+            true
+        })
+        .expect("verified replace");
+        assert_eq!(seen, b"new");
+        assert_eq!(std::fs::read(&path).expect("read"), b"new");
+    }
+
+    #[test]
+    fn private_lock_excludes_other_holders_until_dropped() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join(".kirje-test.lock");
+        let held = lock_private(&open_parent(&path).expect("parent")).expect("lock");
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _lock = lock_private(&open_parent(&path).expect("parent")).expect("lock");
+            tx.send(()).expect("send");
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(held);
+        rx.recv().expect("acquired after release");
+        waiter.join().expect("join");
     }
 
     #[test]

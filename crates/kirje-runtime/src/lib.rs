@@ -20,12 +20,20 @@ use kirje_core::{
 };
 use kirje_local_io::{
     BoundaryError, FileObjectIdentity, ReplaceExpectation, open_existing_regular, open_parent,
-    read_bounded, replace_private,
+    read_bounded, replace_private, replace_private_verified,
 };
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+mod credential_backend;
+
+pub use credential_backend::{
+    CredentialBackend, CredentialBackendService, CredentialBackendSource, CredentialBackendStatus,
+    CredentialLock, CredentialMigrationPreflight, CredentialMigrationReport, CredentialsFileState,
+    credentials_path_for,
+};
 
 const CONFIG_VERSION: u16 = 1;
 const KEYRING_SERVICE: &str = "dev.kirje.mail";
@@ -68,6 +76,21 @@ pub trait AccountRepository: Send + Sync {
     ///
     /// Returns a stable configuration error when persistence fails.
     fn set_policy(&self, policy: AccountPolicy) -> Result<(), MailError>;
+
+    /// Replace the policy for an account only if the effective policy (the
+    /// stored one, or the read-only default when none is stored) still has
+    /// `expected_digest`. The check and the write happen under one atomic
+    /// configuration replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MailErrorCode::ConfigConcurrentUpdate`] when the effective
+    /// policy changed, or a stable configuration error when persistence fails.
+    fn set_policy_if_current(
+        &self,
+        policy: AccountPolicy,
+        expected_digest: &str,
+    ) -> Result<(), MailError>;
 }
 
 /// Storage contract for credentials. Implementations must never expose values
@@ -107,6 +130,8 @@ pub trait SecretStore: Send + Sync {
 #[serde(deny_unknown_fields)]
 struct ConfigDocument {
     version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_backend: Option<CredentialBackend>,
     #[serde(default)]
     accounts: Vec<MailAccountConfig>,
     #[serde(default)]
@@ -117,6 +142,7 @@ impl Default for ConfigDocument {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            credential_backend: None,
             accounts: Vec::new(),
             policies: Vec::new(),
         }
@@ -155,6 +181,26 @@ impl TomlAccountRepository {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Return the explicitly configured credential backend, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns configuration read errors.
+    pub fn credential_backend(&self) -> Result<Option<CredentialBackend>, MailError> {
+        Ok(self.load()?.credential_backend)
+    }
+
+    /// Persist an explicit credential backend choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns configuration read or write errors.
+    pub fn set_credential_backend(&self, backend: CredentialBackend) -> Result<(), MailError> {
+        let (mut document, identity) = self.load_with_identity()?;
+        document.credential_backend = Some(backend);
+        self.save(&document, identity)
     }
 
     fn load(&self) -> Result<ConfigDocument, MailError> {
@@ -308,7 +354,40 @@ impl AccountRepository for TomlAccountRepository {
     }
 
     fn set_policy(&self, policy: AccountPolicy) -> Result<(), MailError> {
-        let (mut document, identity) = self.load_with_identity()?;
+        let (document, identity) = self.load_with_identity()?;
+        self.save_policy(document, identity, policy)
+    }
+
+    fn set_policy_if_current(
+        &self,
+        policy: AccountPolicy,
+        expected_digest: &str,
+    ) -> Result<(), MailError> {
+        let (document, identity) = self.load_with_identity()?;
+        let effective = document
+            .policies
+            .iter()
+            .find(|item| item.account_id == policy.account_id)
+            .cloned()
+            .unwrap_or_else(|| AccountPolicy::default_read_only(policy.account_id.clone()));
+        if effective.digest()? != expected_digest {
+            return Err(MailError::new(
+                MailErrorCode::ConfigConcurrentUpdate,
+                "account policy changed after it was reviewed; review the change again",
+                false,
+            ));
+        }
+        self.save_policy(document, identity, policy)
+    }
+}
+
+impl TomlAccountRepository {
+    fn save_policy(
+        &self,
+        mut document: ConfigDocument,
+        identity: Option<FileObjectIdentity>,
+        policy: AccountPolicy,
+    ) -> Result<(), MailError> {
         if let Some(existing) = document
             .policies
             .iter_mut()
@@ -396,8 +475,11 @@ struct CredentialsDocument {
     credentials: std::collections::BTreeMap<String, String>,
 }
 
-/// Private, local-first credentials store protected by 0600 POSIX permissions.
-/// Avoids macOS Keychain access-control prompts and operates without D-Bus in headless environments.
+/// Private plaintext credentials file protected by `0600` POSIX permissions.
+///
+/// This backend is used only when the user selects it explicitly or when an
+/// existing installation already has a `credentials.toml`; diagnostics always
+/// report it. See [`CredentialBackendService`].
 #[derive(Clone, Debug)]
 pub struct FileSecretStore {
     path: PathBuf,
@@ -461,6 +543,87 @@ impl FileSecretStore {
     }
 }
 
+impl FileSecretStore {
+    /// Account ids with a stored credential, without exposing values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable credential-store error when the file cannot be read.
+    pub fn account_ids(&self) -> Result<Vec<String>, MailError> {
+        Ok(self.read()?.0.credentials.into_keys().collect())
+    }
+
+    /// Whether the file is missing, unusable, or a readable credentials file.
+    #[must_use]
+    pub fn state(&self) -> CredentialsFileState {
+        match self.read() {
+            Ok((_, Some(_))) => CredentialsFileState::Accessible,
+            Ok((_, None)) => CredentialsFileState::Missing,
+            Err(_) => CredentialsFileState::Invalid,
+        }
+    }
+
+    /// Atomically replace the file with `doc`. The temporary file is read
+    /// back and must parse to exactly `doc` before it is renamed into place;
+    /// otherwise the existing file, or its absence, is left untouched.
+    fn replace_verified(
+        &self,
+        doc: &CredentialsDocument,
+        identity: Option<FileObjectIdentity>,
+    ) -> Result<(), MailError> {
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|_| secret_store_error())?;
+        }
+        let parent = open_parent(self.path.as_path()).map_err(|_| secret_store_error())?;
+        let serialized = toml::to_string(doc).map_err(|_| secret_store_error())?;
+        let expectation = identity.map_or(ReplaceExpectation::Missing, ReplaceExpectation::Matches);
+        replace_private_verified(&parent, expectation, serialized.as_bytes(), |written| {
+            std::str::from_utf8(written)
+                .ok()
+                .and_then(|text| toml::from_str::<CredentialsDocument>(text).ok())
+                .is_some_and(|parsed| parsed == *doc)
+        })
+        .map_err(|_| secret_store_error())?;
+        Ok(())
+    }
+
+    /// Put back a previous state: `None` removes the file, `Some` rewrites it.
+    fn restore(&self, original: Option<&CredentialsDocument>) -> Result<(), MailError> {
+        match original {
+            None => match fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(secret_store_error()),
+            },
+            Some(document) => {
+                let parent = open_parent(self.path.as_path()).map_err(|_| secret_store_error())?;
+                let serialized = toml::to_string(document).map_err(|_| secret_store_error())?;
+                replace_private(&parent, ReplaceExpectation::Any, serialized.as_bytes())
+                    .map_err(|_| secret_store_error())?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Delete the credentials file when it holds no credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable credential-store error when the file cannot be read or removed.
+    pub fn remove_if_empty(&self) -> Result<bool, MailError> {
+        let (document, identity) = self.read()?;
+        if identity.is_none() || !document.credentials.is_empty() {
+            return Ok(false);
+        }
+        fs::remove_file(&self.path).map_err(|_| secret_store_error())?;
+        Ok(true)
+    }
+}
+
 impl SecretStore for FileSecretStore {
     fn set(&self, account_id: &str, secret: &SecretString) -> Result<(), MailError> {
         let (mut doc, identity) = self.read()?;
@@ -502,68 +665,6 @@ impl SecretStore for FileSecretStore {
     }
 }
 
-/// Composite store providing zero-prompt local private credentials first,
-/// with fallback to the OS keyring for backward compatibility.
-#[derive(Clone, Debug)]
-pub struct CompositeSecretStore {
-    file_store: FileSecretStore,
-    keyring_store: KeyringSecretStore,
-}
-
-impl CompositeSecretStore {
-    #[must_use]
-    pub fn new(credentials_path: PathBuf) -> Self {
-        Self {
-            file_store: FileSecretStore::new(credentials_path),
-            keyring_store: KeyringSecretStore,
-        }
-    }
-
-    #[must_use]
-    pub fn available(&self) -> bool {
-        true
-    }
-}
-
-impl SecretStore for CompositeSecretStore {
-    fn set(&self, account_id: &str, secret: &SecretString) -> Result<(), MailError> {
-        self.file_store.set(account_id, secret)?;
-        // Best-effort sync to OS keyring; ignore error so it never blocks or fails
-        let _ = self.keyring_store.set(account_id, secret);
-        Ok(())
-    }
-
-    fn get(&self, account_id: &str) -> Result<SecretString, MailError> {
-        // Priority 1: local private file store (silent, 0600 permission, zero OS keychain prompt)
-        if let Ok(secret) = self.file_store.get(account_id) {
-            return Ok(secret);
-        }
-        // Priority 2: fallback to OS keyring
-        self.keyring_store.get(account_id)
-    }
-
-    fn contains(&self, account_id: &str) -> Result<bool, MailError> {
-        if self.file_store.contains(account_id).unwrap_or(false) {
-            return Ok(true);
-        }
-        self.keyring_store.contains(account_id)
-    }
-
-    fn delete(&self, account_id: &str) -> Result<(), MailError> {
-        let res_file = self.file_store.delete(account_id);
-        let res_keyring = self.keyring_store.delete(account_id);
-        if res_file.is_ok() || res_keyring.is_ok() {
-            Ok(())
-        } else {
-            Err(MailError::new(
-                MailErrorCode::SecretMissing,
-                "no credential is stored for this account",
-                false,
-            ))
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct AccountStatus {
     pub account: MailAccountConfig,
@@ -582,8 +683,8 @@ pub struct KirjeRuntime {
 }
 
 impl KirjeRuntime {
-    /// Build the production runtime using local TOML configuration, the OS
-    /// credential store, and the Pimalaya IMAP adapter.
+    /// Build the production runtime using local TOML configuration, the active
+    /// credential backend, and the Pimalaya IMAP adapter.
     ///
     /// # Errors
     ///
@@ -622,13 +723,12 @@ impl KirjeRuntime {
         let index_path = resolve_index_path(custom_config.then_some(path.as_path()), index_path)?;
         let outbox_path =
             resolve_outbox_path(custom_config.then_some(path.as_path()), outbox_path)?;
-        let credentials_path = path.parent().map_or_else(
-            || PathBuf::from("credentials.toml"),
-            |parent| parent.join("credentials.toml"),
-        );
+        // Resolve the backend on every credential access so a long-running
+        // MCP server follows `kirje secret migrate` without a restart.
+        let secrets = CredentialBackendService::local(path.clone()).shared_active_store();
         Ok(Self::with_services_and_mutator(
             Arc::new(TomlAccountRepository::new(path)),
-            Arc::new(CompositeSecretStore::new(credentials_path)),
+            secrets,
             Arc::new(kirje_protocol::PimalayaImapReader),
             Arc::new(kirje_protocol::PimalayaImapReader),
             Arc::new(kirje_store::SqliteMessageIndex::open(index_path)?),
@@ -739,7 +839,7 @@ impl KirjeRuntime {
         })
     }
 
-    /// Persist a secret in the OS credential store.
+    /// Persist a secret in the active credential backend.
     ///
     /// # Errors
     ///
@@ -754,7 +854,7 @@ impl KirjeRuntime {
         self.secrets.set(account_id, secret)
     }
 
-    /// Delete a secret from the OS credential store.
+    /// Delete a secret from the active credential backend.
     ///
     /// # Errors
     ///
@@ -1467,7 +1567,11 @@ impl KirjeRuntime {
         }
     }
 
-    /// Set or update the policy for an account using owner authority.
+    /// Persist the policy for an account.
+    ///
+    /// This service does not check who is asking. Every interface must require
+    /// human presence before persisting a policy that
+    /// [`AccountPolicy::widens`] the current one; MCP exposes no policy writes.
     ///
     /// # Errors
     ///
@@ -1475,6 +1579,24 @@ impl KirjeRuntime {
     pub fn set_account_policy(&self, policy: AccountPolicy) -> Result<(), MailError> {
         let _ = self.account(&policy.account_id)?;
         self.accounts.set_policy(policy)
+    }
+
+    /// Persist the policy for an account only if the effective policy still
+    /// has `expected_digest`, the [`AccountPolicy::digest`] of the policy the
+    /// human reviewed. Interfaces that confirm a change use this so a policy
+    /// replaced between review and write is never silently overwritten.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MailErrorCode::ConfigConcurrentUpdate`] when the policy
+    /// changed since review, or account validation or configuration errors.
+    pub fn set_account_policy_if_current(
+        &self,
+        policy: AccountPolicy,
+        expected_digest: &str,
+    ) -> Result<(), MailError> {
+        let _ = self.account(&policy.account_id)?;
+        self.accounts.set_policy_if_current(policy, expected_digest)
     }
 
     fn account(&self, account_id: &str) -> Result<MailAccountConfig, MailError> {
@@ -2679,6 +2801,61 @@ mod tests {
         // 3. Allowed recipient succeeds and binds policy digest
         let allowed = runtime.plan_send(send_request()).expect("allowed plan");
         assert!(allowed.policy_digest.is_some());
+    }
+
+    #[test]
+    fn conditional_policy_write_rejects_a_policy_changed_since_it_was_read() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let repository = Arc::new(TomlAccountRepository::new(
+            directory.path().join("accounts.toml"),
+        ));
+        repository.create(account()).expect("account");
+        let runtime = KirjeRuntime::with_services(
+            repository,
+            Arc::new(MemorySecrets::default()),
+            Arc::new(NoopReader),
+            Arc::new(
+                kirje_store::SqliteMessageIndex::open(directory.path().join("index.sqlite3"))
+                    .expect("index"),
+            ),
+            Arc::new(
+                kirje_store::SqliteOutbox::open(directory.path().join("outbox.sqlite3"))
+                    .expect("outbox"),
+            ),
+            Arc::new(RecordingSender::default()),
+        );
+
+        // The human confirmed against the default read-only policy...
+        let confirmed = runtime.account_policy("work").expect("policy");
+        let confirmed_digest = confirmed.digest().expect("digest");
+        // ...while another writer replaced it.
+        let mut concurrent = AccountPolicy::default_governed("work");
+        concurrent.recipient_allowlist = vec!["@163.com".to_owned()];
+        runtime
+            .set_account_policy(concurrent.clone())
+            .expect("concurrent write");
+
+        let error = runtime
+            .set_account_policy_if_current(
+                AccountPolicy::default_governed("work"),
+                &confirmed_digest,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ConfigConcurrentUpdate);
+        assert!(!error.retryable);
+        assert_eq!(runtime.account_policy("work").expect("policy"), concurrent);
+
+        let current_digest = concurrent.digest().expect("digest");
+        runtime
+            .set_account_policy_if_current(
+                AccountPolicy::default_read_only("work"),
+                &current_digest,
+            )
+            .expect("matching digest writes");
+        assert_eq!(
+            runtime.account_policy("work").expect("policy"),
+            AccountPolicy::default_read_only("work")
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@
   <p><strong>The Safe, Local-First Email CLI &amp; MCP Engine Built for AI Agents</strong></p>
   <p>
     Give Claude Desktop, Cursor, Zed, and autonomous agents safe access to your real inbox.<br />
-    Zero cloud relay. Immune to prompt injection. Native 163 / QQ / Gmail / IMAP support.
+    Zero cloud relay. Human approval for every send and delete. Native 163 / QQ / Gmail / IMAP support.
   </p>
 
   <p>
@@ -16,6 +16,7 @@
   </p>
 
   <p>
+    <a href="https://kirje.app">Website</a> •
     <a href="#-quick-start-30s">Quick Start</a> •
     <a href="#-the-security-model">Security Model</a> •
     <a href="#-why-kirje">Why Kirje</a> •
@@ -35,10 +36,10 @@ Connecting an LLM directly to your primary email inbox with naive scripts or hos
 
 | Capability | **Kirje (Rust Local Engine)** | Naive Open-Source MCP | Hosted Agent Email APIs |
 | :--- | :--- | :--- | :--- |
-| **Prompt Injection Defense** | ✅ **Immutable Plan → Approve → Apply** | ❌ None (LLM sends/deletes directly) | ❌ API key only |
+| **Prompt Injection Containment** | ✅ **Immutable Plan → Human Approve → Apply** | ❌ None (LLM sends/deletes directly) | ❌ API key only |
 | **Privacy & Data Ownership** | ✅ **100% Local-First, zero cloud relay** | ✅ Local | ❌ Routed via 3rd-party cloud |
 | **Existing Personal Inbox** | ✅ **Connects to your real accounts** | ✅ Partial | ❌ New domain addresses only |
-| **Secret Isolation** | ✅ **`0600` private store (0 OS popups)** | ❌ Plaintext in MCP JSON / env | Cloud API Token |
+| **Secret Isolation** | ✅ **OS credential store by default, never in the agent process** | ❌ Plaintext in MCP JSON / env | Cloud API Token |
 | **Global & China Mail Quirks** | ✅ **Native RFC 2971 & Coremail fixes** | ❌ Fails 163 / QQ handshakes often | — N/A |
 | **Token Efficiency** | ✅ **HTML sanitization + `message_triage`** | ❌ Raw HTML blows up LLM context | Partial |
 
@@ -63,8 +64,8 @@ flowchart LR
 
 1. **Untrusted by Default**: Every email body, subject, header, and attachment is explicitly flagged `"untrusted": true` and HTML-sanitized before reaching the LLM.
 2. **Physical Authority Separation**: The MCP server exposes **zero approval tools**. An agent can draft and stage an immutable `SendPlan` or `OperationPlan` bound to a SHA-256 digest, but cannot approve it.
-3. **Frictionless Human Approval**: Approve plans safely via a native macOS system alert dialog (`kirje send request-approval <id> --apply`) or an interactive human terminal (`kirje send approve <id>`).
-4. **Zero-Popup `0600` Secret Store**: Credentials are stored in a private `0600` POSIX-permissioned file (`credentials.toml`)—never passed via CLI flags, never exposed in stdout, and never triggering annoying macOS Keychain password popups when background agents run.
+3. **Frictionless Human Approval**: Approve plans via a native macOS dialog that shows the full plan (`kirje send request-approval <id> --apply`, `kirje operation request-approval <id>`) or an interactive human terminal (`kirje send approve <id>`).
+4. **OS Credential Store by Default**: Credentials live in the macOS Keychain / Windows Credential Manager / Secret Service. A private `0600` plaintext file is an explicit opt-in that `kirje doctor` always reports. **Exception:** an existing installation that already has a `credentials.toml` and no configured backend keeps using that file until you run `kirje secret migrate --to keychain`; Kirje never migrates silently. `kirje secret migrate --to keychain|file` makes the target hold exactly the source credentials (stale target copies of removed accounts are deleted and listed), verifies every account, and on failure restores the target's previous state. Credentials are never passed via CLI flags and never exposed in output.
 
 ---
 
@@ -101,7 +102,7 @@ kirje account discover you@163.com --pretty
 # Register account locally (non-secret config)
 kirje account add personal you@163.com
 
-# Store your app password securely (interactive TTY prompt, 0600 file store)
+# Store your app password (interactive TTY prompt, OS credential store by default)
 kirje secret set personal
 
 # Verify TLS, IMAP handshake & authentication
@@ -110,16 +111,30 @@ kirje account check personal --pretty
 
 ### 3. One-Click MCP Client Setup
 
-Skip manual JSON editing. Automatically configure Claude Desktop, Cursor, Zed, or Cline in one command:
+Skip manual config editing. Kirje configures Claude Desktop, Claude Code, Codex,
+Cursor, Zed, and Cline. Every command previews first and writes only with
+`--apply`:
 
 ```bash
-# Configure a specific client
-kirje mcp install --client claude-desktop
-kirje mcp install --client cursor
+# Preview, then apply, for one client
+kirje mcp install --client claude-code
+kirje mcp install --client claude-code --apply
 
-# Or configure all detected clients at once (use --dry-run to preview)
-kirje mcp install --client all
+# Preview or apply for every detected client
+kirje mcp install --client all --apply
+
+# Remove the kirje entry again
+kirje mcp uninstall --client codex --apply
 ```
+
+Comments and formatting in JSONC and TOML files are kept, a file that cannot be
+parsed is never rewritten, and the previous file is saved as a new
+`<file>.kirje-<UTC timestamp>.bak` (shown in the preview, never overwritten)
+before a locked, atomic replace. Previews never print values from an existing
+entry except the `command` and `args` Kirje writes. Claude Code is changed
+through `claude mcp` and verified afterwards; entries Kirje cannot safely
+rewrite (another transport, or extra fields such as `env`) are refused for
+manual handling.
 
 ---
 
@@ -136,7 +151,7 @@ kirje message triage --account personal --limit 15 --pretty
 Approve agent-staged emails without manually typing long UUIDs in a terminal:
 
 ```bash
-# Pops a native macOS confirmation dialog showing sender, recipients & subject
+# Pops a native macOS dialog showing account, To/Cc/Bcc, subject, body, attachments & digest
 kirje send request-approval <plan-id> --apply
 ```
 
@@ -183,8 +198,7 @@ For autonomous agents, an installable Agent Skill is included at [`skills/kirje/
 ```text
 crates/
 ├── kirje-core        # Provider-neutral domain contracts, bounds, triage & presets
-├── kirje-protocol    # IMAP / SMTP / JMAP adapters (RFC 2971 & Coremail fixes)
-├── kirje-credential  # Private 0600 FileSecretStore & OS keyring abstraction
+├── kirje-protocol    # IMAP / SMTP adapters (RFC 2971 & Coremail fixes)
 ├── kirje-local-io    # Safe atomic file I/O & symlink/boundary guards
 ├── kirje-store       # Transactional SQLite index, sync cursors & unified ledger
 ├── kirje-runtime     # Shared application services for CLI and MCP

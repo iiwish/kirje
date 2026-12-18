@@ -763,6 +763,12 @@ pub async fn serve_stdio(
     outbox_path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let runtime = KirjeRuntime::local_with_paths(config_path, index_path, outbox_path)?;
+    // Fail fast, before the handshake, on a configuration every tool would
+    // reject; the error goes to stderr through the caller.
+    runtime
+        .list_accounts()
+        .map_err(anyhow::Error::new)
+        .map_err(|error| error.context("cannot load the account configuration"))?;
     let service = KirjeMcp::new(runtime).serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
@@ -828,6 +834,12 @@ mod tests {
 
         assert_eq!(names, expected_tools);
         assert!(!names.iter().any(|name| name.contains("approve")));
+        for forbidden in ["policy", "secret", "credential", "backend"] {
+            assert!(
+                !names.iter().any(|name| name.contains(forbidden)),
+                "MCP must not expose {forbidden} tools"
+            );
+        }
     }
 
     #[test]
