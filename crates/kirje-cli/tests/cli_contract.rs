@@ -1,5 +1,15 @@
 use assert_cmd::Command;
 
+/// Integration tests never touch the developer's or CI's OS credential store:
+/// every configuration they create selects the plaintext file backend unless
+/// a test is explicitly about the keychain default, and those tests only
+/// assert backend status without reading or writing an entry.
+const FILE_BACKEND_CONFIG: &str = "version = 1\ncredential_backend = \"file\"\n";
+
+fn write_file_backend_config(path: &std::path::Path) {
+    std::fs::write(path, FILE_BACKEND_CONFIG).expect("file-backend config");
+}
+
 #[test]
 fn provider_registry_is_inspectable_without_configuration_or_credentials() {
     let list = Command::cargo_bin("kirje")
@@ -39,6 +49,7 @@ fn provider_registry_is_inspectable_without_configuration_or_credentials() {
 fn account_add_and_list_share_a_versioned_json_contract() {
     let directory = tempfile::tempdir().expect("temp dir");
     let config = directory.path().join("accounts.toml");
+    write_file_backend_config(&config);
 
     let added = Command::cargo_bin("kirje")
         .expect("kirje binary")
@@ -101,6 +112,7 @@ fn account_add_and_list_share_a_versioned_json_contract() {
 fn secret_input_is_rejected_outside_a_tty_and_never_echoed() {
     let directory = tempfile::tempdir().expect("temp dir");
     let config = directory.path().join("accounts.toml");
+    write_file_backend_config(&config);
     Command::cargo_bin("kirje")
         .expect("kirje binary")
         .args([
@@ -151,6 +163,7 @@ fn malformed_commands_return_json_and_exit_two() {
 fn empty_local_index_status_and_search_need_no_secret() {
     let directory = tempfile::tempdir().expect("temp dir");
     let config = directory.path().join("accounts.toml");
+    write_file_backend_config(&config);
     let index = directory.path().join("index.sqlite3");
     Command::cargo_bin("kirje")
         .expect("kirje binary")
@@ -237,6 +250,7 @@ fn empty_local_index_status_and_search_need_no_secret() {
 #[test]
 fn relative_config_and_index_paths_are_supported() {
     let directory = tempfile::tempdir().expect("temp dir");
+    write_file_backend_config(&directory.path().join("accounts.toml"));
     let output = Command::cargo_bin("kirje")
         .expect("kirje binary")
         .current_dir(directory.path())
@@ -263,6 +277,7 @@ fn relative_config_and_index_paths_are_supported() {
 fn send_plan_is_local_and_approval_rejects_piped_input() {
     let directory = tempfile::tempdir().expect("temp dir");
     let config = directory.path().join("accounts.toml");
+    write_file_backend_config(&config);
     let index = directory.path().join("index.sqlite3");
     let outbox = directory.path().join("outbox.sqlite3");
     let request = directory.path().join("send.json");
@@ -469,23 +484,35 @@ fn schema_command_matches_stable_contract_golden() {
 }
 
 fn policy_fixture() -> (tempfile::TempDir, Vec<String>) {
-    fixture_with_account("personal")
+    fixture_with_account("personal", true)
 }
 
-/// A fixture whose only account id cannot collide with a real account.
-/// Tests that migrate into the real OS credential store must use it: a
-/// migration makes the target match the source exactly, so a colliding id
-/// would delete a developer's real stored credential.
+/// A fixture with no `credential_backend` setting, so the keychain is the
+/// default backend. Tests using it must only assert backend status and must
+/// never read or write a credential.
+fn keychain_default_fixture() -> (tempfile::TempDir, Vec<String>) {
+    fixture_with_account("personal", false)
+}
+
+/// A keychain-default fixture whose only account id cannot collide with a
+/// real account, for the ignored end-to-end migration into the real OS
+/// credential store.
 fn isolated_credential_fixture() -> (tempfile::TempDir, Vec<String>) {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    fixture_with_account(&format!("kirje-test-{}-{nanos}", std::process::id()))
+    fixture_with_account(
+        &format!("kirje-test-{}-{nanos}", std::process::id()),
+        false,
+    )
 }
 
-fn fixture_with_account(account_id: &str) -> (tempfile::TempDir, Vec<String>) {
+fn fixture_with_account(account_id: &str, file_backend: bool) -> (tempfile::TempDir, Vec<String>) {
     let directory = tempfile::tempdir().expect("temp dir");
+    if file_backend {
+        write_file_backend_config(&directory.path().join("accounts.toml"));
+    }
     let common = vec![
         "--config".to_owned(),
         directory
@@ -626,10 +653,15 @@ fn doctor(common: &[String]) -> serde_json::Value {
 
 #[test]
 fn doctor_reports_the_default_keychain_backend() {
-    let (_directory, common) = policy_fixture();
+    // Status only: no entry is read or written. Without a usable OS store
+    // (for example Linux CI without Secret Service) doctor reports the
+    // backend as unavailable instead of failing.
+    let (_directory, common) = keychain_default_fixture();
     let report = doctor(&common);
     assert_eq!(report["data"]["credential_backend"], "keychain");
     assert_eq!(report["data"]["credential_backend_source"], "default");
+    assert_eq!(report["data"]["credential_store"], "os_native");
+    assert!(report["data"]["credential_store_backend_available"].is_boolean());
     assert_eq!(report["data"]["credentials_file"]["exists"], false);
     assert_eq!(report["data"]["warnings"], serde_json::json!([]));
 }
@@ -643,6 +675,7 @@ fn doctor_reports_an_invalid_credentials_file_as_unavailable() {
     std::fs::write(directory.path().join("credentials.toml"), "not = [valid").expect("write");
     let report = doctor(&common);
     assert_eq!(report["data"]["credential_backend"], "file");
+    assert_eq!(report["data"]["credential_backend_source"], "configured");
     assert_eq!(report["data"]["credentials_file"]["exists"], true);
     assert_eq!(report["data"]["credentials_file_state"], "invalid");
     assert_eq!(report["data"]["credential_store_backend_available"], false);
@@ -659,10 +692,12 @@ fn doctor_reports_an_invalid_credentials_file_as_unavailable() {
 }
 
 #[test]
-fn legacy_credentials_file_is_kept_reported_and_migratable() {
-    let (directory, common) = isolated_credential_fixture();
-    let credentials = directory.path().join("credentials.toml");
-    std::fs::write(&credentials, "version = 1\n").expect("legacy file");
+fn legacy_credentials_file_is_kept_and_reported() {
+    // No backend setting and an existing file: the file backend stays active.
+    // Nothing here touches the OS credential store.
+    let (directory, common) = keychain_default_fixture();
+    std::fs::write(directory.path().join("credentials.toml"), "version = 1\n")
+        .expect("legacy file");
 
     let report = doctor(&common);
     assert_eq!(report["data"]["credential_backend"], "file");
@@ -670,11 +705,29 @@ fn legacy_credentials_file_is_kept_reported_and_migratable() {
         report["data"]["credential_backend_source"],
         "legacy_file_detected"
     );
+    assert_eq!(report["data"]["credential_store"], "private_file");
     let warnings = report["data"]["warnings"].to_string();
     assert!(
         warnings.contains("kirje secret migrate --to keychain"),
         "{warnings}"
     );
+}
+
+/// End-to-end migration into the real OS credential store.
+///
+/// Ignored by default: it writes to and deletes from the developer's real
+/// keychain (under a unique throwaway account id) and fails where no OS store
+/// exists, such as Linux CI without Secret Service. The migration logic,
+/// including overwrite and deletion previews, is covered by the in-memory
+/// keychain tests in `kirje-runtime`. Run it manually with:
+///
+/// `cargo test -p kirje-cli --test cli_contract -- --ignored legacy_credentials_file_migrates_into_the_real_keychain`
+#[test]
+#[ignore = "writes to the real OS credential store; run manually with --ignored"]
+fn legacy_credentials_file_migrates_into_the_real_keychain() {
+    let (directory, common) = isolated_credential_fixture();
+    let credentials = directory.path().join("credentials.toml");
+    std::fs::write(&credentials, "version = 1\n").expect("legacy file");
 
     let migrated = Command::cargo_bin("kirje")
         .expect("kirje binary")
@@ -687,6 +740,10 @@ fn legacy_credentials_file_is_kept_reported_and_migratable() {
     assert_eq!(migrated["data"]["from"], "file");
     assert_eq!(migrated["data"]["to"], "keychain");
     assert_eq!(migrated["data"]["credentials_file_removed"], true);
+    assert_eq!(
+        migrated["data"]["preflight"]["confirmation_required"],
+        false
+    );
     assert!(!credentials.exists());
 
     let report = doctor(&common);
@@ -696,7 +753,8 @@ fn legacy_credentials_file_is_kept_reported_and_migratable() {
 
 #[test]
 fn migrating_to_plaintext_file_requires_a_human_terminal() {
-    let (directory, common) = policy_fixture();
+    // Refused at the terminal check, before any credential is read.
+    let (directory, common) = keychain_default_fixture();
     let output = Command::cargo_bin("kirje")
         .expect("kirje binary")
         .args(&common)

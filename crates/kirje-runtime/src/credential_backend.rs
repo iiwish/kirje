@@ -107,6 +107,39 @@ pub struct CredentialMigrationReport {
     /// committed; the source copy was kept and the account needs `secret set`.
     #[serde(default)]
     pub source_changed_accounts: Vec<String>,
+    /// The read-only preview computed before anything was changed.
+    #[serde(default)]
+    pub preflight: CredentialMigrationPreflight,
+}
+
+/// Read-only preview of what a migration would change in the target backend,
+/// computed before any write. Lists account ids only, never values.
+///
+/// Keychain entries are keyed by account id alone, so another Kirje
+/// configuration that uses the same account id shares the same entry; the
+/// preview is how a human sees that before it is overwritten or deleted.
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+pub struct CredentialMigrationPreflight {
+    /// Accounts whose target entry exists with a different value and would be
+    /// overwritten.
+    pub target_overwrites: Vec<String>,
+    /// Accounts with no source credential whose target entry would be deleted.
+    pub target_deletions: Vec<String>,
+    /// Accounts whose target entry already holds the source value; not
+    /// changed and not counted as overwrites.
+    pub target_identical: Vec<String>,
+    /// Whether the migration needed explicit human confirmation because it
+    /// overwrites or deletes existing target entries.
+    pub confirmation_required: bool,
+}
+
+impl CredentialMigrationPreflight {
+    /// Whether applying the migration would overwrite or delete an existing
+    /// target entry.
+    #[must_use]
+    pub fn needs_confirmation(&self) -> bool {
+        !self.target_overwrites.is_empty() || !self.target_deletions.is_empty()
+    }
 }
 
 /// Held while credentials are written or migrated. Released when dropped.
@@ -122,6 +155,18 @@ pub struct CredentialBackendService {
     file: FileSecretStore,
     credentials_path: PathBuf,
     keychain: Arc<dyn SecretStore>,
+    /// Records the explicit backend setting. Replaceable in tests to simulate
+    /// a write that lands but still reports an error.
+    persist_backend: PersistBackend,
+}
+
+type PersistBackend = fn(&TomlAccountRepository, CredentialBackend) -> Result<(), MailError>;
+
+fn persist_backend_setting(
+    repository: &TomlAccountRepository,
+    backend: CredentialBackend,
+) -> Result<(), MailError> {
+    repository.set_credential_backend(backend)
 }
 
 /// What a failed migration must undo in the target backend.
@@ -149,6 +194,7 @@ impl CredentialBackendService {
             file: FileSecretStore::new(credentials_path.clone()),
             credentials_path,
             keychain,
+            persist_backend: persist_backend_setting,
         }
     }
 
@@ -235,17 +281,33 @@ impl CredentialBackendService {
     /// Make `to` hold exactly the source credentials, verify every account,
     /// persist the explicit setting, then delete the source copies.
     ///
-    /// The whole migration holds the credential lock. Every target account's
-    /// previous state is captured first; a failure before the setting is
-    /// persisted undoes only this migration's writes and restores overwritten
-    /// or deleted values. A plaintext target file is built and verified in a
-    /// temporary file before it is atomically put in place.
+    /// The whole migration holds the credential lock. A read-only preflight
+    /// first reads every source credential and every target entry and lists
+    /// the target entries that would be overwritten (present with a different
+    /// value) or deleted (present with no source credential). `confirm` is
+    /// called with that preflight before anything is written; an error from
+    /// it aborts the migration with nothing changed. If a target entry
+    /// differs from the preflight when it is about to be written, the
+    /// migration stops and undoes its own writes.
+    ///
+    /// A failure before the setting is persisted undoes only this migration's
+    /// writes and restores overwritten or deleted values. A plaintext target
+    /// file is built and verified in a temporary file before it is atomically
+    /// put in place. If recording the setting reports an error but the
+    /// configuration already selects `to`, the target is kept, the source is
+    /// kept, and the error says so; the configuration never points at a
+    /// rolled-back backend.
     ///
     /// # Errors
     ///
-    /// Returns configuration or credential-store errors. When the rollback
-    /// itself fails, the error message names the affected accounts.
-    pub fn migrate(&self, to: CredentialBackend) -> Result<CredentialMigrationReport, MailError> {
+    /// Returns configuration or credential-store errors, or the error from
+    /// `confirm`. When the rollback itself fails, the error message names the
+    /// affected accounts.
+    pub fn migrate(
+        &self,
+        to: CredentialBackend,
+        confirm: impl FnOnce(&CredentialMigrationPreflight) -> Result<(), MailError>,
+    ) -> Result<CredentialMigrationReport, MailError> {
         let _lock = self.lock()?;
         let status = self.status()?;
         let from = status.backend;
@@ -277,6 +339,7 @@ impl CredentialBackendService {
                 credentials_file_removed: false,
                 target_copies_removed: Vec::new(),
                 source_changed_accounts: Vec::new(),
+                preflight: CredentialMigrationPreflight::default(),
             });
         }
 
@@ -294,26 +357,64 @@ impl CredentialBackendService {
             .cloned()
             .collect();
 
+        let target_before = read_target_state(target.as_ref(), &ids)?;
+        let mut preflight = preflight_for(&snapshot, &target_before);
+        preflight.confirmation_required = preflight.needs_confirmation();
+        confirm(&preflight)?;
+
         let (undo, removed) = match to {
-            CredentialBackend::File => self.write_file_target(&snapshot)?,
+            CredentialBackend::File => self.write_file_target(&snapshot, &target_before)?,
             CredentialBackend::Keychain => {
                 let mut undo = Vec::new();
                 let mut removed = Vec::new();
-                if let Err(error) =
-                    write_store_target(target.as_ref(), &ids, &snapshot, &mut undo, &mut removed)
-                {
+                if let Err(error) = write_store_target(
+                    target.as_ref(),
+                    &ids,
+                    &snapshot,
+                    &target_before,
+                    &mut undo,
+                    &mut removed,
+                ) {
                     return Err(self.rollback(target.as_ref(), TargetUndo::Store(undo), error));
                 }
                 (TargetUndo::Store(undo), removed)
             }
         };
 
-        let committed = self
+        let verified = self
             .verify_target(to, target.as_ref(), &ids, &snapshot)
-            .and_then(|()| verify_source_unchanged(source.as_ref(), &ids, &snapshot))
-            .and_then(|()| self.repository.set_credential_backend(to));
-        if let Err(error) = committed {
+            .and_then(|()| verify_source_unchanged(source.as_ref(), &ids, &snapshot));
+        if let Err(error) = verified {
             return Err(self.rollback(target.as_ref(), undo, error));
+        }
+        if let Err(error) = (self.persist_backend)(&self.repository, to) {
+            // The write may have landed even though it reported an error.
+            // Roll back only when the configuration provably does not select
+            // the target; otherwise keep both copies so it never points at an
+            // empty backend.
+            return Err(match self.repository.credential_backend() {
+                Ok(Some(current)) if current == to => MailError::new(
+                    error.code,
+                    format!(
+                        "{}; the configuration nevertheless selects the {} backend now, which holds every migrated credential (verified); the {} copies were kept and not deleted. Run `kirje doctor` to confirm, then remove the old copies yourself",
+                        error.message,
+                        to.as_str(),
+                        from.as_str()
+                    ),
+                    false,
+                ),
+                Ok(_) => self.rollback(target.as_ref(), undo, error),
+                Err(_) => MailError::new(
+                    error.code,
+                    format!(
+                        "{}; the configuration could not be re-read, so nothing was rolled back: the {} backend holds every migrated credential (verified) and the {} copies were kept. Run `kirje doctor` to see which backend is active",
+                        error.message,
+                        to.as_str(),
+                        from.as_str()
+                    ),
+                    false,
+                ),
+            });
         }
 
         let mut cleanup_failed = Vec::new();
@@ -342,6 +443,7 @@ impl CredentialBackendService {
             credentials_file_removed,
             target_copies_removed: removed,
             source_changed_accounts: source_changed,
+            preflight,
         })
     }
 
@@ -350,8 +452,19 @@ impl CredentialBackendService {
     fn write_file_target(
         &self,
         snapshot: &BTreeMap<String, SecretString>,
+        target_before: &BTreeMap<String, SecretString>,
     ) -> Result<(TargetUndo, Vec<String>), MailError> {
         let (original, identity) = self.file.read()?;
+        let unchanged = original.credentials.len() == target_before.len()
+            && target_before.iter().all(|(id, value)| {
+                original
+                    .credentials
+                    .get(id)
+                    .is_some_and(|stored| stored == value.expose_secret())
+            });
+        if !unchanged {
+            return Err(target_changed_error());
+        }
         let removed = original
             .credentials
             .keys()
@@ -469,11 +582,22 @@ impl SecretStore for ActiveSecretStore {
         self.service.active_store()?.set(account_id, secret)
     }
 
+    /// Reads take no lock. A migration can switch the backend between
+    /// resolving it and reading, so a missing credential is retried once
+    /// against a freshly resolved backend.
     fn get(&self, account_id: &str) -> Result<SecretString, MailError> {
-        self.service.active_store()?.get(account_id)
+        match self.service.active_store()?.get(account_id) {
+            Err(error) if error.code == MailErrorCode::SecretMissing => {
+                self.service.active_store()?.get(account_id)
+            }
+            result => result,
+        }
     }
 
     fn contains(&self, account_id: &str) -> Result<bool, MailError> {
+        if self.service.active_store()?.contains(account_id)? {
+            return Ok(true);
+        }
         self.service.active_store()?.contains(account_id)
     }
 
@@ -505,11 +629,21 @@ fn write_store_target(
     target: &dyn SecretStore,
     ids: &BTreeSet<String>,
     snapshot: &BTreeMap<String, SecretString>,
+    target_before: &BTreeMap<String, SecretString>,
     undo: &mut Vec<(String, Option<SecretString>)>,
     removed: &mut Vec<String>,
 ) -> Result<(), MailError> {
     for id in ids {
         let original = read_optional(target, id)?;
+        let as_previewed = match (target_before.get(id), &original) {
+            (Some(previewed), Some(current)) => same(previewed, current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !as_previewed {
+            // The human confirmed a preview that no longer holds.
+            return Err(target_changed_error());
+        }
         match (snapshot.get(id), original) {
             (Some(value), original) => {
                 if original
@@ -538,6 +672,37 @@ fn write_store_target(
         }
     }
     Ok(())
+}
+
+/// Every target entry that exists for `ids`. Read-only.
+fn read_target_state(
+    target: &dyn SecretStore,
+    ids: &BTreeSet<String>,
+) -> Result<BTreeMap<String, SecretString>, MailError> {
+    read_snapshot(target, ids)
+}
+
+fn preflight_for(
+    snapshot: &BTreeMap<String, SecretString>,
+    target_before: &BTreeMap<String, SecretString>,
+) -> CredentialMigrationPreflight {
+    let mut preflight = CredentialMigrationPreflight::default();
+    for (id, existing) in target_before {
+        match snapshot.get(id) {
+            Some(value) if same(value, existing) => preflight.target_identical.push(id.clone()),
+            Some(_) => preflight.target_overwrites.push(id.clone()),
+            None => preflight.target_deletions.push(id.clone()),
+        }
+    }
+    preflight
+}
+
+fn target_changed_error() -> MailError {
+    MailError::new(
+        MailErrorCode::SecretStoreUnavailable,
+        "target credentials changed after the migration preview; nothing was changed, retry the migration",
+        false,
+    )
 }
 
 fn verify_source_unchanged(
@@ -618,6 +783,8 @@ mod tests {
         get_calls: Mutex<usize>,
         /// Runs after every successful `set`, simulating another writer.
         on_set: Option<SetHook>,
+        /// Runs before every `get`, simulating a concurrent migration.
+        on_get: Option<SetHook>,
     }
 
     fn store_error() -> MailError {
@@ -655,6 +822,9 @@ mod tests {
             };
             if self.fail_get_ids.contains(account_id) || self.fail_get_calls.contains(&call) {
                 return Err(store_error());
+            }
+            if let Some(hook) = &self.on_get {
+                hook(account_id);
             }
             self.values
                 .lock()
@@ -728,6 +898,19 @@ mod tests {
         SecretString::from(value.to_owned())
     }
 
+    #[allow(clippy::unnecessary_wraps)]
+    fn accept(_: &CredentialMigrationPreflight) -> Result<(), MailError> {
+        Ok(())
+    }
+
+    fn refuse(_: &CredentialMigrationPreflight) -> Result<(), MailError> {
+        Err(MailError::new(
+            MailErrorCode::HumanPresenceRequired,
+            "refused",
+            false,
+        ))
+    }
+
     #[test]
     fn new_installations_default_to_the_os_credential_store() {
         let fixture = fixture();
@@ -793,7 +976,7 @@ mod tests {
 
         let report = fixture
             .service
-            .migrate(CredentialBackend::Keychain)
+            .migrate(CredentialBackend::Keychain, accept)
             .expect("migrate");
         assert!(report.changed);
         assert_eq!(report.from, CredentialBackend::File);
@@ -827,7 +1010,7 @@ mod tests {
 
         let report = fixture
             .service
-            .migrate(CredentialBackend::File)
+            .migrate(CredentialBackend::File, accept)
             .expect("migrate");
         assert!(report.changed);
         assert_eq!(report.migrated_accounts, vec!["work"]);
@@ -857,7 +1040,7 @@ mod tests {
 
         let error = fixture
             .service
-            .migrate(CredentialBackend::Keychain)
+            .migrate(CredentialBackend::Keychain, accept)
             .unwrap_err();
         assert_eq!(error.code, MailErrorCode::SecretStoreUnavailable);
         assert_eq!(
@@ -878,7 +1061,7 @@ mod tests {
             .expect("set");
         let report = fixture
             .service
-            .migrate(CredentialBackend::Keychain)
+            .migrate(CredentialBackend::Keychain, accept)
             .expect("migrate");
         assert!(!report.changed);
         assert_eq!(report.accounts_without_credential, vec!["home"]);
@@ -920,7 +1103,7 @@ mod tests {
 
         let error = fixture
             .service
-            .migrate(CredentialBackend::Keychain)
+            .migrate(CredentialBackend::Keychain, accept)
             .unwrap_err();
         assert_eq!(error.code, MailErrorCode::SecretStoreUnavailable);
         assert_eq!(
@@ -950,7 +1133,7 @@ mod tests {
 
         let error = fixture
             .service
-            .migrate(CredentialBackend::Keychain)
+            .migrate(CredentialBackend::Keychain, accept)
             .unwrap_err();
         assert!(
             error.message.contains("rollback") && error.message.contains("home"),
@@ -976,7 +1159,7 @@ mod tests {
 
         fixture
             .service
-            .migrate(CredentialBackend::File)
+            .migrate(CredentialBackend::File, accept)
             .unwrap_err();
         assert!(
             !credentials_file(&fixture).exists(),
@@ -1005,7 +1188,7 @@ mod tests {
         let fixture = fixture_with(keychain);
         fixture
             .service
-            .migrate(CredentialBackend::File)
+            .migrate(CredentialBackend::File, accept)
             .unwrap_err();
         assert!(!credentials_file(&fixture).exists());
         assert_eq!(
@@ -1028,7 +1211,7 @@ mod tests {
             .expect("configure");
         fixture
             .service
-            .migrate(CredentialBackend::File)
+            .migrate(CredentialBackend::File, accept)
             .unwrap_err();
         assert_eq!(file.account_ids().expect("ids"), vec!["home"]);
         assert_eq!(
@@ -1055,7 +1238,7 @@ mod tests {
 
         let report = fixture
             .service
-            .migrate(CredentialBackend::Keychain)
+            .migrate(CredentialBackend::Keychain, accept)
             .expect("migrate");
         assert_eq!(report.migrated_accounts, vec!["work"]);
         assert_eq!(report.target_copies_removed, vec!["home"]);
@@ -1080,7 +1263,7 @@ mod tests {
 
         let report = fixture
             .service
-            .migrate(CredentialBackend::File)
+            .migrate(CredentialBackend::File, accept)
             .expect("migrate");
         assert_eq!(report.migrated_accounts, vec!["work"]);
         assert_eq!(report.target_copies_removed, vec!["home"]);
@@ -1115,7 +1298,7 @@ mod tests {
         let file = FileSecretStore::new(credentials);
         file.set("work", &secret("original")).expect("work");
 
-        service.migrate(CredentialBackend::Keychain).unwrap_err();
+        service.migrate(CredentialBackend::Keychain, accept).unwrap_err();
         assert_eq!(file.get("work").expect("kept").expose_secret(), "changed");
         assert!(keychain.values.lock().expect("lock").is_empty());
         assert_eq!(
@@ -1157,7 +1340,7 @@ mod tests {
 
         fixture
             .service
-            .migrate(CredentialBackend::File)
+            .migrate(CredentialBackend::File, accept)
             .expect("migrate");
         assert_eq!(
             store.get("work").expect("get").expose_secret(),
@@ -1201,5 +1384,228 @@ mod tests {
                 .credentials_file_state,
             CredentialsFileState::Accessible
         );
+    }
+
+    fn config_path(fixture: &Fixture) -> PathBuf {
+        fixture.directory.path().join("accounts.toml")
+    }
+
+    #[test]
+    fn preflight_lists_overwrites_and_deletions_and_refusal_changes_nothing() {
+        let keychain = MemoryKeychain::default();
+        seed_keychain(
+            &keychain,
+            &[("home", "stale-home"), ("work", "work-old"), ("same", "same")],
+        );
+        let fixture = fixture_with(keychain);
+        let file = FileSecretStore::new(credentials_file(&fixture));
+        file.set("work", &secret("work-new")).expect("work");
+        file.set("same", &secret("same")).expect("same");
+
+        let mut seen = None;
+        let error = fixture
+            .service
+            .migrate(CredentialBackend::Keychain, |preflight| {
+                seen = Some(preflight.clone());
+                refuse(preflight)
+            })
+            .unwrap_err();
+        assert_eq!(error.code, MailErrorCode::HumanPresenceRequired);
+        let preflight = seen.expect("confirmation was asked");
+        assert_eq!(preflight.target_overwrites, vec!["work"]);
+        assert_eq!(preflight.target_deletions, vec!["home"]);
+        assert_eq!(preflight.target_identical, vec!["same"]);
+        assert!(preflight.confirmation_required);
+        let serialized = serde_json::to_string(&preflight).expect("json");
+        assert!(!serialized.contains("work-new") && !serialized.contains("stale-home"));
+
+        assert_eq!(
+            keychain_value(&fixture, "home").as_deref(),
+            Some("stale-home")
+        );
+        assert_eq!(
+            keychain_value(&fixture, "work").as_deref(),
+            Some("work-old")
+        );
+        assert_eq!(file.get("work").expect("kept").expose_secret(), "work-new");
+        let status = fixture.service.status().expect("status");
+        assert_eq!(status.backend, CredentialBackend::File);
+        assert_eq!(status.source, CredentialBackendSource::LegacyFileDetected);
+    }
+
+    #[test]
+    fn identical_target_entries_need_no_confirmation() {
+        let keychain = MemoryKeychain::default();
+        seed_keychain(&keychain, &[("work", "work-secret")]);
+        let fixture = fixture_with(keychain);
+        let file = FileSecretStore::new(credentials_file(&fixture));
+        file.set("work", &secret("work-secret")).expect("work");
+
+        let report = fixture
+            .service
+            .migrate(CredentialBackend::Keychain, |preflight| {
+                assert!(!preflight.needs_confirmation());
+                Ok(())
+            })
+            .expect("migrate");
+        assert_eq!(report.preflight.target_identical, vec!["work"]);
+        assert!(report.preflight.target_overwrites.is_empty());
+        assert!(report.preflight.target_deletions.is_empty());
+        assert!(!report.preflight.confirmation_required);
+        let json = serde_json::to_value(&report).expect("json");
+        assert_eq!(json["preflight"]["confirmation_required"], false);
+    }
+
+    #[test]
+    fn preflight_covers_a_plaintext_target_file() {
+        let keychain = MemoryKeychain::default();
+        seed_keychain(&keychain, &[("work", "work-secret")]);
+        let fixture = fixture_with(keychain);
+        let file = FileSecretStore::new(credentials_file(&fixture));
+        file.set("work", &secret("other")).expect("work");
+        file.set("home", &secret("stale")).expect("home");
+        TomlAccountRepository::new(config_path(&fixture))
+            .set_credential_backend(CredentialBackend::Keychain)
+            .expect("configure");
+
+        let mut seen = None;
+        fixture
+            .service
+            .migrate(CredentialBackend::File, |preflight| {
+                seen = Some(preflight.clone());
+                refuse(preflight)
+            })
+            .unwrap_err();
+        let preflight = seen.expect("asked");
+        assert_eq!(preflight.target_overwrites, vec!["work"]);
+        assert_eq!(preflight.target_deletions, vec!["home"]);
+        assert_eq!(file.get("work").expect("kept").expose_secret(), "other");
+        assert_eq!(file.get("home").expect("kept").expose_secret(), "stale");
+    }
+
+    #[test]
+    fn a_target_change_after_the_preview_aborts_the_migration() {
+        let fixture = fixture();
+        let file = FileSecretStore::new(credentials_file(&fixture));
+        file.set("work", &secret("work-secret")).expect("work");
+        let keychain = Arc::clone(&fixture.keychain);
+
+        let error = fixture
+            .service
+            .migrate(CredentialBackend::Keychain, |preflight| {
+                assert!(!preflight.needs_confirmation());
+                // Another configuration writes the shared entry meanwhile.
+                keychain
+                    .set("work", &secret("someone-else"))
+                    .expect("concurrent writer");
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.message.contains("preview"), "{}", error.message);
+        assert_eq!(
+            keychain_value(&fixture, "work").as_deref(),
+            Some("someone-else")
+        );
+        assert_eq!(
+            file.get("work").expect("kept").expose_secret(),
+            "work-secret"
+        );
+        assert_eq!(
+            fixture.service.status().expect("status").backend,
+            CredentialBackend::File
+        );
+    }
+
+    #[test]
+    fn a_setting_write_that_lands_but_errors_keeps_the_target() {
+        let mut fixture = fixture();
+        fixture.service.persist_backend = |repository, backend| {
+            repository.set_credential_backend(backend)?;
+            Err(MailError::new(
+                MailErrorCode::ConfigWrite,
+                "sync failed",
+                true,
+            ))
+        };
+        let file = FileSecretStore::new(credentials_file(&fixture));
+        file.set("work", &secret("work-secret")).expect("work");
+
+        let error = fixture
+            .service
+            .migrate(CredentialBackend::Keychain, accept)
+            .unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ConfigWrite);
+        assert!(!error.retryable);
+        assert!(
+            error.message.contains("selects the keychain backend")
+                && error.message.contains("kept"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("work-secret"));
+        let status = fixture.service.status().expect("status");
+        assert_eq!(status.backend, CredentialBackend::Keychain);
+        assert_eq!(
+            keychain_value(&fixture, "work").as_deref(),
+            Some("work-secret"),
+            "the configured backend must not be emptied"
+        );
+        assert_eq!(
+            file.get("work").expect("source kept").expose_secret(),
+            "work-secret"
+        );
+    }
+
+    #[test]
+    fn a_setting_write_that_did_not_land_rolls_back() {
+        let mut fixture = fixture();
+        fixture.service.persist_backend =
+            |_, _| Err(MailError::new(MailErrorCode::ConfigWrite, "denied", true));
+        let file = FileSecretStore::new(credentials_file(&fixture));
+        file.set("work", &secret("work-secret")).expect("work");
+
+        let error = fixture
+            .service
+            .migrate(CredentialBackend::Keychain, accept)
+            .unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ConfigWrite);
+        assert_eq!(keychain_value(&fixture, "work"), None);
+        assert_eq!(
+            fixture.service.status().expect("status").backend,
+            CredentialBackend::File
+        );
+    }
+
+    #[test]
+    fn a_read_racing_a_migration_retries_against_the_new_backend() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let config = directory.path().join("accounts.toml");
+        let credentials = directory.path().join("credentials.toml");
+        let hook_config = config.clone();
+        let hook_file = FileSecretStore::new(credentials.clone());
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        let keychain = MemoryKeychain {
+            // The first keychain read happens just after a migration to the
+            // file backend has committed and removed the keychain copy.
+            on_get: Some(Box::new(move |_| {
+                if !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    hook_file
+                        .set("work", &SecretString::from("moved".to_owned()))
+                        .expect("file");
+                    TomlAccountRepository::new(hook_config.clone())
+                        .set_credential_backend(CredentialBackend::File)
+                        .expect("configure");
+                }
+            })),
+            ..MemoryKeychain::default()
+        };
+        let repository = TomlAccountRepository::new(config.clone());
+        repository.create(account("work")).expect("work");
+        repository
+            .set_credential_backend(CredentialBackend::Keychain)
+            .expect("configure");
+        let service = CredentialBackendService::new(config, Arc::new(keychain));
+        let store = service.shared_active_store();
+        assert_eq!(store.get("work").expect("retried").expose_secret(), "moved");
     }
 }
