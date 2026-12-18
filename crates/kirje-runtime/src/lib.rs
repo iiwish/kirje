@@ -75,6 +75,21 @@ pub trait AccountRepository: Send + Sync {
     ///
     /// Returns a stable configuration error when persistence fails.
     fn set_policy(&self, policy: AccountPolicy) -> Result<(), MailError>;
+
+    /// Replace the policy for an account only if the effective policy (the
+    /// stored one, or the read-only default when none is stored) still has
+    /// `expected_digest`. The check and the write happen under one atomic
+    /// configuration replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MailErrorCode::ConfigConcurrentUpdate`] when the effective
+    /// policy changed, or a stable configuration error when persistence fails.
+    fn set_policy_if_current(
+        &self,
+        policy: AccountPolicy,
+        expected_digest: &str,
+    ) -> Result<(), MailError>;
 }
 
 /// Storage contract for credentials. Implementations must never expose values
@@ -338,7 +353,40 @@ impl AccountRepository for TomlAccountRepository {
     }
 
     fn set_policy(&self, policy: AccountPolicy) -> Result<(), MailError> {
-        let (mut document, identity) = self.load_with_identity()?;
+        let (document, identity) = self.load_with_identity()?;
+        self.save_policy(document, identity, policy)
+    }
+
+    fn set_policy_if_current(
+        &self,
+        policy: AccountPolicy,
+        expected_digest: &str,
+    ) -> Result<(), MailError> {
+        let (document, identity) = self.load_with_identity()?;
+        let effective = document
+            .policies
+            .iter()
+            .find(|item| item.account_id == policy.account_id)
+            .cloned()
+            .unwrap_or_else(|| AccountPolicy::default_read_only(policy.account_id.clone()));
+        if effective.digest()? != expected_digest {
+            return Err(MailError::new(
+                MailErrorCode::ConfigConcurrentUpdate,
+                "account policy changed after it was reviewed; review the change again",
+                false,
+            ));
+        }
+        self.save_policy(document, identity, policy)
+    }
+}
+
+impl TomlAccountRepository {
+    fn save_policy(
+        &self,
+        mut document: ConfigDocument,
+        identity: Option<FileObjectIdentity>,
+        policy: AccountPolicy,
+    ) -> Result<(), MailError> {
         if let Some(existing) = document
             .policies
             .iter_mut()
@@ -1472,6 +1520,24 @@ impl KirjeRuntime {
     pub fn set_account_policy(&self, policy: AccountPolicy) -> Result<(), MailError> {
         let _ = self.account(&policy.account_id)?;
         self.accounts.set_policy(policy)
+    }
+
+    /// Persist the policy for an account only if the effective policy still
+    /// has `expected_digest`, the [`AccountPolicy::digest`] of the policy the
+    /// human reviewed. Interfaces that confirm a change use this so a policy
+    /// replaced between review and write is never silently overwritten.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MailErrorCode::ConfigConcurrentUpdate`] when the policy
+    /// changed since review, or account validation or configuration errors.
+    pub fn set_account_policy_if_current(
+        &self,
+        policy: AccountPolicy,
+        expected_digest: &str,
+    ) -> Result<(), MailError> {
+        let _ = self.account(&policy.account_id)?;
+        self.accounts.set_policy_if_current(policy, expected_digest)
     }
 
     fn account(&self, account_id: &str) -> Result<MailAccountConfig, MailError> {
@@ -2676,6 +2742,61 @@ mod tests {
         // 3. Allowed recipient succeeds and binds policy digest
         let allowed = runtime.plan_send(send_request()).expect("allowed plan");
         assert!(allowed.policy_digest.is_some());
+    }
+
+    #[test]
+    fn conditional_policy_write_rejects_a_policy_changed_since_it_was_read() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let repository = Arc::new(TomlAccountRepository::new(
+            directory.path().join("accounts.toml"),
+        ));
+        repository.create(account()).expect("account");
+        let runtime = KirjeRuntime::with_services(
+            repository,
+            Arc::new(MemorySecrets::default()),
+            Arc::new(NoopReader),
+            Arc::new(
+                kirje_store::SqliteMessageIndex::open(directory.path().join("index.sqlite3"))
+                    .expect("index"),
+            ),
+            Arc::new(
+                kirje_store::SqliteOutbox::open(directory.path().join("outbox.sqlite3"))
+                    .expect("outbox"),
+            ),
+            Arc::new(RecordingSender::default()),
+        );
+
+        // The human confirmed against the default read-only policy...
+        let confirmed = runtime.account_policy("work").expect("policy");
+        let confirmed_digest = confirmed.digest().expect("digest");
+        // ...while another writer replaced it.
+        let mut concurrent = AccountPolicy::default_governed("work");
+        concurrent.recipient_allowlist = vec!["@163.com".to_owned()];
+        runtime
+            .set_account_policy(concurrent.clone())
+            .expect("concurrent write");
+
+        let error = runtime
+            .set_account_policy_if_current(
+                AccountPolicy::default_governed("work"),
+                &confirmed_digest,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, MailErrorCode::ConfigConcurrentUpdate);
+        assert!(!error.retryable);
+        assert_eq!(runtime.account_policy("work").expect("policy"), concurrent);
+
+        let current_digest = concurrent.digest().expect("digest");
+        runtime
+            .set_account_policy_if_current(
+                AccountPolicy::default_read_only("work"),
+                &current_digest,
+            )
+            .expect("matching digest writes");
+        assert_eq!(
+            runtime.account_policy("work").expect("policy"),
+            AccountPolicy::default_read_only("work")
+        );
     }
 
     #[test]

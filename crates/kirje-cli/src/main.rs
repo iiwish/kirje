@@ -583,30 +583,43 @@ async fn main() -> ExitCode {
         }
     };
     let pretty = cli.pretty;
+    let stdout_reserved = is_mcp_serve(&cli);
     match run(cli).await {
         Ok(code) => code,
         Err(error) => {
             eprintln!("kirje: {error:#}");
-            let _ = print_error(
-                MailError::new(
-                    MailErrorCode::Internal,
-                    "Kirje could not complete the local operation",
-                    false,
-                ),
-                pretty,
-            );
+            if let Some(envelope) = failure_envelope(stdout_reserved) {
+                let _ = print_error(envelope, pretty);
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
-    if matches!(
+const fn is_mcp_serve(cli: &Cli) -> bool {
+    matches!(
         cli.command,
         Command::Mcp {
             command: McpCommand::Serve
         }
-    ) {
+    )
+}
+
+/// The JSON error envelope for an unexpected failure, or `None` in MCP stdio
+/// mode, where stdout carries only protocol messages and failures go to
+/// stderr with a non-zero exit code.
+fn failure_envelope(stdout_reserved: bool) -> Option<MailError> {
+    (!stdout_reserved).then(|| {
+        MailError::new(
+            MailErrorCode::Internal,
+            "Kirje could not complete the local operation",
+            false,
+        )
+    })
+}
+
+async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    if is_mcp_serve(&cli) {
         kirje_mcp::serve_stdio(cli.config, cli.index, cli.outbox)
             .await
             .context("MCP stdio server stopped unexpectedly")?;
@@ -967,19 +980,11 @@ fn handle_send(cli: &Cli, command: &SendCommand) -> Result<Value, MailError> {
             require_interactive_approval_terminal()?;
             let runtime = runtime(cli)?;
             let plan = runtime.send_plan(plan_id)?;
-            let review = serde_json::to_string_pretty(&serde_json::json!({
-                "account_id": plan.request.account_id,
-                "to": plan.request.to,
-                "cc": plan.request.cc,
-                "bcc": plan.request.bcc,
-                "subject": plan.request.subject,
-                "text": plan.request.text,
-                "html": plan.request.html,
-                "attachment_summaries": plan.attachment_summaries,
-            }))
-            .map_err(|_| {
-                MailError::new(MailErrorCode::Internal, "cannot render send plan", false)
-            })?;
+            let review =
+                serde_json::to_string_pretty(&approval_dialog::send_terminal_review(&plan))
+                    .map_err(|_| {
+                        MailError::new(MailErrorCode::Internal, "cannot render send plan", false)
+                    })?;
             eprintln!(
                 "Review immutable send plan {} (sha256 {}):\n{}",
                 plan.id, plan.content_sha256, review
@@ -1019,32 +1024,79 @@ fn handle_request_approval(cli: &Cli, plan_id: &str, apply: bool) -> Result<Valu
     }
     let runtime = runtime(cli)?;
     let plan = runtime.send_plan(plan_id)?;
-    let review = approval_dialog::send_review(&plan, chrono::Utc::now());
-    if !approval_dialog::request_dialog_approval(&review, &terminal_command)? {
+    let now = chrono::Utc::now();
+    ensure_awaiting_approval(
+        plan.status == kirje_core::SendPlanStatus::Planned,
+        Some(plan.expires_at),
+        now,
+    )?;
+    let review = approval_dialog::send_review(&plan, now);
+    if !approval_dialog::request_dialog_approval(&review)? {
         return Err(MailError::invalid_input(
             "send approval was rejected or canceled by user",
         ));
     }
 
     let approved_record = runtime.approve_send(plan_id)?;
-    if apply {
+    let (record_key, record, status) = if apply {
         let applied_record = runtime.apply_send(plan_id)?;
-        json_value(serde_json::json!({
-            "contract_version": CONTRACT_VERSION,
-            "plan_id": plan_id,
-            "approved": true,
-            "applied": true,
-            "result": applied_record,
-        }))
+        let status = json_value(applied_record.status)?;
+        ("result", json_value(applied_record)?, status)
     } else {
-        json_value(serde_json::json!({
-            "contract_version": CONTRACT_VERSION,
-            "plan_id": plan_id,
-            "approved": true,
-            "applied": false,
-            "plan": approved_record,
-        }))
+        let status = json_value(approved_record.status)?;
+        ("plan", json_value(approved_record)?, status)
+    };
+    Ok(approval_outcome(
+        ("plan_id", plan_id),
+        apply,
+        (record_key, record),
+        status,
+    ))
+}
+
+/// Refuse before any dialog is shown unless the record is planned and unexpired.
+fn ensure_awaiting_approval(
+    planned: bool,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), MailError> {
+    if !planned {
+        return Err(MailError::new(
+            MailErrorCode::SendPlanState,
+            "only a planned record can be approved",
+            false,
+        ));
     }
+    if expires_at.is_some_and(|expires_at| expires_at <= now) {
+        return Err(MailError::new(
+            MailErrorCode::SendPlanState,
+            "the plan has expired; create a new plan",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// Result of an approval request. `applied` is kept for 1.x compatibility and
+/// means only that apply was attempted; `apply_attempted` says the same
+/// explicitly, and `final_status` is the record's actual state afterwards
+/// (for example `sent`, `failed`, `ambiguous`, or `succeeded`). Only
+/// `final_status` tells whether the remote change happened.
+fn approval_outcome(
+    id: (&str, &str),
+    apply_attempted: bool,
+    record: (&str, Value),
+    final_status: Value,
+) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("contract_version".to_owned(), Value::from(CONTRACT_VERSION));
+    object.insert(id.0.to_owned(), Value::from(id.1));
+    object.insert("approved".to_owned(), Value::Bool(true));
+    object.insert("applied".to_owned(), Value::Bool(apply_attempted));
+    object.insert("apply_attempted".to_owned(), Value::Bool(apply_attempted));
+    object.insert("final_status".to_owned(), final_status);
+    object.insert(record.0.to_owned(), record.1);
+    Value::Object(object)
 }
 
 fn handle_operation_request_approval(
@@ -1060,32 +1112,34 @@ fn handle_operation_request_approval(
     }
     let runtime = runtime(cli)?;
     let operation = runtime.mail_operation(operation_id)?;
-    let review = approval_dialog::operation_review(&operation, chrono::Utc::now());
-    if !approval_dialog::request_dialog_approval(&review, &terminal_command)? {
+    let now = chrono::Utc::now();
+    let review = approval_dialog::operation_review(&operation, now)?;
+    ensure_awaiting_approval(
+        operation.status == kirje_core::OperationStatus::Planned,
+        operation.expires_at,
+        now,
+    )?;
+    if !approval_dialog::request_dialog_approval(&review)? {
         return Err(MailError::invalid_input(
             "operation approval was rejected or canceled by user",
         ));
     }
 
     let approved_record = runtime.approve_operation(operation_id)?;
-    if apply {
+    let (record_key, record, status) = if apply {
         let applied_record = runtime.apply_mail_operation(operation_id)?;
-        json_value(serde_json::json!({
-            "contract_version": CONTRACT_VERSION,
-            "operation_id": operation_id,
-            "approved": true,
-            "applied": true,
-            "result": applied_record,
-        }))
+        let status = json_value(applied_record.status)?;
+        ("result", json_value(applied_record)?, status)
     } else {
-        json_value(serde_json::json!({
-            "contract_version": CONTRACT_VERSION,
-            "operation_id": operation_id,
-            "approved": true,
-            "applied": false,
-            "operation": approved_record,
-        }))
-    }
+        let status = json_value(approved_record.status)?;
+        ("operation", json_value(approved_record)?, status)
+    };
+    Ok(approval_outcome(
+        ("operation_id", operation_id),
+        apply,
+        (record_key, record),
+        status,
+    ))
 }
 
 const MAX_SEND_INPUT_BYTES: usize = 24 * 1024 * 1024;
@@ -1139,7 +1193,8 @@ fn handle_operation(cli: &Cli, command: &OperationCommand) -> Result<Value, Mail
             require_interactive_approval_terminal()?;
             let runtime = runtime(cli)?;
             let operation = runtime.mail_operation(operation_id)?;
-            let review = serde_json::to_string_pretty(&operation).map_err(|_| {
+            let review = approval_dialog::operation_terminal_review(&operation)?;
+            let review = serde_json::to_string_pretty(&review).map_err(|_| {
                 MailError::new(MailErrorCode::Internal, "cannot render operation", false)
             })?;
             eprintln!(
@@ -1199,8 +1254,10 @@ fn handle_policy(cli: &Cli, command: &PolicyCommand) -> Result<Value, MailError>
 fn apply_policy_change(runtime: &KirjeRuntime, policy: AccountPolicy) -> Result<Value, MailError> {
     policy.validate()?;
     let current = runtime.account_policy(&policy.account_id)?;
+    let reviewed_digest = current.digest()?;
     policy_gate::confirm_policy_change(&terminal::SystemTerminal, &current, &policy)?;
-    runtime.set_account_policy(policy.clone())?;
+    // Write only if the policy the human reviewed is still the active one.
+    runtime.set_account_policy_if_current(policy.clone(), &reviewed_digest)?;
     json_value(policy)
 }
 
@@ -1512,7 +1569,7 @@ fn schema_report() -> SchemaReport {
             command(
                 "mcp install [--client <client>] [--apply]",
                 "agent_client_configuration",
-                "preview, then atomically add kirje to an AI client's MCP configuration",
+                "preview, then atomically add kirje to an AI client's MCP configuration; results[] keep status, command, and args",
             ),
             command(
                 "mcp uninstall [--client <client>] [--apply]",
@@ -1527,12 +1584,12 @@ fn schema_report() -> SchemaReport {
             command(
                 "send request-approval <plan-id>",
                 "interactive_system_approval",
-                "native macOS approval dialog showing the full plan",
+                "native macOS approval dialog showing the full plan; approved, applied (apply attempted), apply_attempted, final_status",
             ),
             command(
                 "operation request-approval <operation-id>",
                 "interactive_system_approval",
-                "native macOS approval dialog showing the full operation",
+                "native macOS approval dialog showing the full operation; approved, applied (apply attempted), apply_attempted, final_status",
             ),
         ],
         stable_exit_codes: vec![
@@ -1669,6 +1726,60 @@ mod tests {
             entry.name == "send reconcile <plan-id> --assertion <text>"
                 && entry.safety == "operator_local_write"
         }));
+    }
+
+    #[test]
+    fn mcp_serve_failures_never_write_an_envelope_to_stdout() {
+        let serve = Cli::try_parse_from(["kirje", "mcp", "serve"]).expect("parse");
+        assert!(is_mcp_serve(&serve));
+        assert!(failure_envelope(is_mcp_serve(&serve)).is_none());
+
+        let doctor = Cli::try_parse_from(["kirje", "doctor"]).expect("parse");
+        assert!(!is_mcp_serve(&doctor));
+        let envelope = failure_envelope(is_mcp_serve(&doctor)).expect("CLI envelope");
+        assert_eq!(envelope.code, MailErrorCode::Internal);
+    }
+
+    #[test]
+    fn expired_or_non_planned_records_are_refused_before_any_dialog() {
+        let now = chrono::Utc::now();
+        ensure_awaiting_approval(true, Some(now + chrono::Duration::minutes(1)), now)
+            .expect("planned and unexpired");
+        ensure_awaiting_approval(true, None, now).expect("no expiry");
+        for (planned, expires_at) in [
+            (false, Some(now + chrono::Duration::minutes(1))),
+            (true, Some(now)),
+            (true, Some(now - chrono::Duration::seconds(1))),
+        ] {
+            let error = ensure_awaiting_approval(planned, expires_at, now).unwrap_err();
+            assert_eq!(error.code, MailErrorCode::SendPlanState);
+        }
+    }
+
+    #[test]
+    fn approval_outcome_separates_apply_attempt_from_final_status() {
+        let outcome = approval_outcome(
+            ("plan_id", "p"),
+            true,
+            ("result", serde_json::json!({"status": "failed"})),
+            Value::from("failed"),
+        );
+        assert_eq!(outcome["approved"], true);
+        assert_eq!(outcome["applied"], true, "kept for 1.x compatibility");
+        assert_eq!(outcome["apply_attempted"], true);
+        assert_eq!(outcome["final_status"], "failed");
+        assert_eq!(outcome["result"]["status"], "failed");
+
+        let outcome = approval_outcome(
+            ("operation_id", "o"),
+            false,
+            ("operation", serde_json::json!({})),
+            Value::from("approved"),
+        );
+        assert_eq!(outcome["applied"], false);
+        assert_eq!(outcome["apply_attempted"], false);
+        assert_eq!(outcome["final_status"], "approved");
+        assert_eq!(outcome["operation_id"], "o");
     }
 
     #[test]
