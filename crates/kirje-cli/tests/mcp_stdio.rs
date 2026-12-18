@@ -112,7 +112,7 @@ fn startup_failure_keeps_stdout_empty_and_exits_non_zero() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("config_read") || stderr.contains("account configuration"),
+        stderr.contains("cannot load the account configuration"),
         "stderr must explain the configuration error: {stderr}"
     );
 }
