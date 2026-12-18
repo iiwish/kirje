@@ -828,6 +828,12 @@ mod tests {
 
         assert_eq!(names, expected_tools);
         assert!(!names.iter().any(|name| name.contains("approve")));
+        for forbidden in ["policy", "secret", "credential", "backend"] {
+            assert!(
+                !names.iter().any(|name| name.contains(forbidden)),
+                "MCP must not expose {forbidden} tools"
+            );
+        }
     }
 
     #[test]

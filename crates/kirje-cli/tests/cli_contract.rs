@@ -323,13 +323,13 @@ fn send_plan_is_local_and_approval_rejects_piped_input() {
         serde_json::from_slice(&rejected_plan.stdout).expect("rej JSON");
     assert_eq!(rej_json["error"]["code"], "unsupported_capability");
 
-    // Enable governed remote write for personal account
-    Command::cargo_bin("kirje")
-        .expect("kirje binary")
-        .args(common)
-        .args(["policy", "enable", "personal"])
-        .assert()
-        .success();
+    // Widening policy requires a human terminal; the operator edits the
+    // private configuration directly in this non-interactive test.
+    let mut document = std::fs::read_to_string(&config)
+        .expect("config")
+        .replace("policies = []\n", "");
+    document.push_str("\n[[policies]]\naccount_id = \"personal\"\nallow_remote_write = true\n");
+    std::fs::write(&config, document).expect("write policy");
 
     let planned = Command::cargo_bin("kirje")
         .expect("kirje binary")
@@ -440,6 +440,7 @@ fn schema_command_matches_stable_contract_golden() {
     assert!(names.contains(&"provider list|show <id-or-domain>"));
     assert!(names.contains(&"account add|list|status|check"));
     assert!(names.contains(&"secret set|delete <account-id>"));
+    assert!(names.contains(&"secret migrate --to <keychain|file>"));
     assert!(names.contains(&"mailbox list"));
     assert!(names.contains(&"message search|read"));
     assert!(names.contains(&"message search-local"));
@@ -452,6 +453,8 @@ fn schema_command_matches_stable_contract_golden() {
     assert!(names.contains(&"draft create|show|list|update|discard"));
     assert!(names.contains(&"operation plan|show|list|audit"));
     assert!(names.contains(&"operation approve|apply"));
+    assert!(names.contains(&"send request-approval <plan-id>"));
+    assert!(names.contains(&"operation request-approval <operation-id>"));
     assert!(names.contains(&"policy show|set|enable <account>"));
     assert!(names.contains(&"mcp serve"));
 
@@ -463,4 +466,210 @@ fn schema_command_matches_stable_contract_golden() {
         .map(|ec| ec["code"].as_i64().expect("code"))
         .collect();
     assert_eq!(codes, vec![0, 1, 2]);
+}
+
+fn policy_fixture() -> (tempfile::TempDir, Vec<String>) {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let common = vec![
+        "--config".to_owned(),
+        directory
+            .path()
+            .join("accounts.toml")
+            .to_str()
+            .expect("config")
+            .to_owned(),
+        "--index".to_owned(),
+        directory
+            .path()
+            .join("index.sqlite3")
+            .to_str()
+            .expect("index")
+            .to_owned(),
+        "--outbox".to_owned(),
+        directory
+            .path()
+            .join("outbox.sqlite3")
+            .to_str()
+            .expect("outbox")
+            .to_owned(),
+    ];
+    Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["account", "add", "personal", "agent@163.com"])
+        .assert()
+        .success();
+    (directory, common)
+}
+
+fn policy_show(common: &[String]) -> serde_json::Value {
+    let output = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(common)
+        .args(["policy", "show", "personal"])
+        .output()
+        .expect("policy show");
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).expect("policy JSON")
+}
+
+#[test]
+fn widening_policy_requires_a_human_terminal() {
+    let (directory, common) = policy_fixture();
+
+    let enable = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["policy", "enable", "personal"])
+        .write_stdin("personal\n")
+        .output()
+        .expect("policy enable");
+    assert_eq!(enable.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&enable.stdout).expect("JSON");
+    assert_eq!(json["error"]["code"], "human_presence_required");
+    assert_eq!(json["error"]["retryable"], false);
+
+    let policy = directory.path().join("policy.json");
+    std::fs::write(
+        &policy,
+        r#"{"account_id":"personal","allow_remote_write":true}"#,
+    )
+    .expect("policy input");
+    let set = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["policy", "set", "personal", "--input"])
+        .arg(&policy)
+        .output()
+        .expect("policy set");
+    assert_eq!(set.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&set.stdout).expect("JSON");
+    assert_eq!(json["error"]["code"], "human_presence_required");
+
+    assert_eq!(policy_show(&common)["data"]["allow_remote_write"], false);
+}
+
+#[test]
+fn tightening_policy_needs_no_terminal() {
+    let (directory, common) = policy_fixture();
+    let config = directory.path().join("accounts.toml");
+    let mut document = std::fs::read_to_string(&config)
+        .expect("config")
+        .replace("policies = []\n", "");
+    document.push_str(
+        "\n[[policies]]\naccount_id = \"personal\"\nallow_remote_write = true\nallowed_operations = [\"set_read\", \"delete\"]\n",
+    );
+    std::fs::write(&config, document).expect("write policy");
+
+    let policy = directory.path().join("policy.json");
+    std::fs::write(
+        &policy,
+        r#"{"account_id":"personal","allow_remote_write":true,"allowed_operations":["set_read"],"max_recipients_per_send":5}"#,
+    )
+    .expect("policy input");
+    let narrowed = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["policy", "set", "personal", "--input"])
+        .arg(&policy)
+        .output()
+        .expect("policy set");
+    assert!(narrowed.status.success(), "{narrowed:?}");
+    let shown = policy_show(&common);
+    assert_eq!(
+        shown["data"]["allowed_operations"],
+        serde_json::json!(["set_read"])
+    );
+
+    std::fs::write(
+        &policy,
+        r#"{"account_id":"personal","allow_remote_write":false}"#,
+    )
+    .expect("policy input");
+    let disabled = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["policy", "set", "personal", "--input"])
+        .arg(&policy)
+        .output()
+        .expect("policy set");
+    assert!(disabled.status.success());
+    assert_eq!(policy_show(&common)["data"]["allow_remote_write"], false);
+}
+
+fn doctor(common: &[String]) -> serde_json::Value {
+    let output = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(common)
+        .args(["doctor"])
+        .output()
+        .expect("doctor");
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).expect("doctor JSON")
+}
+
+#[test]
+fn doctor_reports_the_default_keychain_backend() {
+    let (_directory, common) = policy_fixture();
+    let report = doctor(&common);
+    assert_eq!(report["data"]["credential_backend"], "keychain");
+    assert_eq!(report["data"]["credential_backend_source"], "default");
+    assert_eq!(report["data"]["credentials_file"]["exists"], false);
+    assert_eq!(report["data"]["warnings"], serde_json::json!([]));
+}
+
+#[test]
+fn legacy_credentials_file_is_kept_reported_and_migratable() {
+    let (directory, common) = policy_fixture();
+    let credentials = directory.path().join("credentials.toml");
+    std::fs::write(&credentials, "version = 1\n").expect("legacy file");
+
+    let report = doctor(&common);
+    assert_eq!(report["data"]["credential_backend"], "file");
+    assert_eq!(
+        report["data"]["credential_backend_source"],
+        "legacy_file_detected"
+    );
+    let warnings = report["data"]["warnings"].to_string();
+    assert!(
+        warnings.contains("kirje secret migrate --to keychain"),
+        "{warnings}"
+    );
+
+    let migrated = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["secret", "migrate", "--to", "keychain"])
+        .output()
+        .expect("migrate");
+    assert!(migrated.status.success(), "{migrated:?}");
+    let migrated: serde_json::Value = serde_json::from_slice(&migrated.stdout).expect("JSON");
+    assert_eq!(migrated["data"]["from"], "file");
+    assert_eq!(migrated["data"]["to"], "keychain");
+    assert_eq!(migrated["data"]["credentials_file_removed"], true);
+    assert!(!credentials.exists());
+
+    let report = doctor(&common);
+    assert_eq!(report["data"]["credential_backend"], "keychain");
+    assert_eq!(report["data"]["credential_backend_source"], "configured");
+}
+
+#[test]
+fn migrating_to_plaintext_file_requires_a_human_terminal() {
+    let (directory, common) = policy_fixture();
+    let output = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args(&common)
+        .args(["secret", "migrate", "--to", "file"])
+        .write_stdin("file\n")
+        .output()
+        .expect("migrate");
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(json["error"]["code"], "human_presence_required");
+    assert!(!directory.path().join("credentials.toml").exists());
+    assert_eq!(
+        doctor(&common)["data"]["credential_backend_source"],
+        "default"
+    );
 }

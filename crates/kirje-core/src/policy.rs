@@ -70,6 +70,48 @@ impl AccountPolicy {
         }
     }
 
+    /// Return whether replacing `current` with `self` grants any permission
+    /// that `current` does not.
+    ///
+    /// Widening includes enabling remote writes, permitting an additional
+    /// operation, recipient rule, or mailbox, and raising or removing a limit.
+    /// Empty operation and allowlist sets mean "unrestricted", and `None`
+    /// limits mean "unlimited". A policy with remote writes disabled grants no
+    /// remote permission and therefore never widens. Callers must require human
+    /// presence before persisting a widening change.
+    #[must_use]
+    pub fn widens(&self, current: &Self) -> bool {
+        if !self.allow_remote_write {
+            return false;
+        }
+        if !current.allow_remote_write {
+            return true;
+        }
+        let operations_widen = restriction_widens(
+            &self.allowed_operations,
+            &current.allowed_operations,
+            |candidate, existing| candidate == existing,
+        );
+        let recipients_widen = restriction_widens(
+            &self.recipient_allowlist,
+            &current.recipient_allowlist,
+            |candidate, existing| candidate.trim().eq_ignore_ascii_case(existing.trim()),
+        );
+        let mailboxes_widen = restriction_widens(
+            &self.mailbox_allowlist,
+            &current.mailbox_allowlist,
+            |candidate, existing| candidate.eq_ignore_ascii_case(existing),
+        );
+        operations_widen
+            || recipients_widen
+            || mailboxes_widen
+            || limit_widens(
+                self.max_recipients_per_send.map(u64::from),
+                current.max_recipients_per_send.map(u64::from),
+            )
+            || limit_widens(self.max_send_bytes, current.max_send_bytes)
+    }
+
     /// Compute the immutable SHA256 digest of this policy.
     ///
     /// # Errors
@@ -203,5 +245,29 @@ impl AccountPolicy {
         }
 
         Ok(())
+    }
+}
+
+/// An empty restriction set means "unrestricted". A candidate set widens the
+/// current one when it lifts the restriction or adds an item not already
+/// permitted.
+fn restriction_widens<T>(candidate: &[T], current: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
+    if current.is_empty() {
+        return false;
+    }
+    if candidate.is_empty() {
+        return true;
+    }
+    candidate
+        .iter()
+        .any(|item| !current.iter().any(|existing| same(item, existing)))
+}
+
+/// `None` means "unlimited".
+fn limit_widens(candidate: Option<u64>, current: Option<u64>) -> bool {
+    match (candidate, current) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(candidate), Some(current)) => candidate > current,
     }
 }

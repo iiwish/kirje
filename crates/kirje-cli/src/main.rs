@@ -18,12 +18,17 @@ use kirje_local_io::{
     BoundaryError, open_existing_regular, open_parent, read_bounded, read_stream_bounded,
 };
 use kirje_runtime::{
-    AccountRepository, KeyringSecretStore, KirjeRuntime, TomlAccountRepository, resolve_index_path,
-    resolve_outbox_path,
+    AccountRepository, CredentialBackend, CredentialBackendService, KeyringSecretStore,
+    KirjeRuntime, TomlAccountRepository, resolve_index_path, resolve_outbox_path,
 };
 use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::Value;
+
+mod approval_dialog;
+mod policy_gate;
+mod secret_backend;
+mod terminal;
 
 #[derive(Parser)]
 #[command(
@@ -68,7 +73,7 @@ enum Command {
         #[command(subcommand)]
         command: ProviderCommand,
     },
-    /// Manage credentials through the OS credential store.
+    /// Manage credentials in the active credential backend.
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
@@ -167,6 +172,27 @@ enum SecretCommand {
     Set { account_id: String },
     /// Delete a stored credential after interactive account-bound confirmation.
     Delete { account_id: String },
+    /// Move every credential to another backend and delete the old copies.
+    /// Moving to the plaintext file requires interactive confirmation.
+    Migrate {
+        #[arg(long)]
+        to: BackendArg,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BackendArg {
+    Keychain,
+    File,
+}
+
+impl From<BackendArg> for CredentialBackend {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Keychain => Self::Keychain,
+            BackendArg::File => Self::File,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -329,7 +355,7 @@ enum SendCommand {
     },
     /// Approve one exact plan in an interactive human terminal.
     Approve { plan_id: String },
-    /// Request interactive system approval for an immutable send plan without manual terminal typing.
+    /// Show the full immutable send plan in the native macOS approval dialog.
     RequestApproval {
         plan_id: String,
         /// Automatically apply and send the email once approved.
@@ -394,6 +420,13 @@ enum OperationCommand {
     },
     /// Approve one exact operation in an interactive human terminal.
     Approve { operation_id: String },
+    /// Show the full immutable operation in the native macOS approval dialog.
+    RequestApproval {
+        operation_id: String,
+        /// Automatically apply the operation once approved.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Apply one already-approved operation at most once.
     Apply { operation_id: String },
     /// Read the append-only audit trail for one operation.
@@ -502,6 +535,10 @@ struct DoctorReport {
     credential_store: &'static str,
     credential_store_backend_available: bool,
     credential_store_operation_check: &'static str,
+    credential_backend: CredentialBackend,
+    credential_backend_source: kirje_runtime::CredentialBackendSource,
+    credentials_file: FileStatus,
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -747,6 +784,18 @@ fn handle_secret(cli: &Cli, command: &SecretCommand) -> Result<Value, MailError>
                 "stored": false
             }))
         }
+        SecretCommand::Migrate { to } => {
+            let to = CredentialBackend::from(*to);
+            secret_backend::confirm_backend_migration(&terminal::SystemTerminal, to)?;
+            json_value(CredentialBackendService::local(config_path(cli)?).migrate(to)?)
+        }
+    }
+}
+
+fn config_path(cli: &Cli) -> Result<PathBuf, MailError> {
+    match &cli.config {
+        Some(path) => Ok(path.clone()),
+        None => TomlAccountRepository::default_path(),
     }
 }
 
@@ -977,35 +1026,16 @@ fn handle_send(cli: &Cli, command: &SendCommand) -> Result<Value, MailError> {
 }
 
 fn handle_request_approval(cli: &Cli, plan_id: &str, apply: bool) -> Result<Value, MailError> {
+    let terminal_command = format!("kirje send approve {plan_id}");
+    if !cfg!(target_os = "macos") {
+        return Err(approval_dialog::unsupported_platform_error(
+            &terminal_command,
+        ));
+    }
     let runtime = runtime(cli)?;
     let plan = runtime.send_plan(plan_id)?;
-
-    let is_macos = cfg!(target_os = "macos");
-    let approved = if is_macos {
-        let to_emails: Vec<String> = plan.request.to.iter().map(|a| a.email.clone()).collect();
-        prompt_macos_approval(
-            &plan.id,
-            &plan.request.account_id,
-            &to_emails,
-            &plan.request.subject,
-        )?
-    } else if io::stdin().is_terminal() {
-        eprintln!(
-            "Send Request: from={}, to={:?}, subject={}",
-            plan.request.account_id,
-            plan.request.to.iter().map(|a| &a.email).collect::<Vec<_>>(),
-            plan.request.subject
-        );
-        let answer =
-            rpassword::prompt_password("Approve this send plan? [y/N]: ").unwrap_or_default();
-        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-    } else {
-        return Err(MailError::invalid_input(
-            "request-approval requires a macOS desktop session or an interactive terminal",
-        ));
-    };
-
-    if !approved {
+    let review = approval_dialog::send_review(&plan, chrono::Utc::now());
+    if !approval_dialog::request_dialog_approval(&review, &terminal_command)? {
         return Err(MailError::invalid_input(
             "send approval was rejected or canceled by user",
         ));
@@ -1032,37 +1062,44 @@ fn handle_request_approval(cli: &Cli, plan_id: &str, apply: bool) -> Result<Valu
     }
 }
 
-fn prompt_macos_approval(
-    _plan_id: &str,
-    account_id: &str,
-    recipients: &[String],
-    subject: &str,
-) -> Result<bool, MailError> {
-    let script = format!(
-        r#"display alert "Kirje 邮件发送审批请求" message "发件账户: {}\n收件人: {}\n主题: {}\n\n是否批准此发送计划？" as critical buttons {{"拒绝", "批准发送"}} default button "拒绝" cancel button "拒绝""#,
-        account_id.replace('"', "\\\""),
-        recipients.join(", ").replace('"', "\\\""),
-        subject.replace('"', "\\\"")
-    );
+fn handle_operation_request_approval(
+    cli: &Cli,
+    operation_id: &str,
+    apply: bool,
+) -> Result<Value, MailError> {
+    let terminal_command = format!("kirje operation approve {operation_id}");
+    if !cfg!(target_os = "macos") {
+        return Err(approval_dialog::unsupported_platform_error(
+            &terminal_command,
+        ));
+    }
+    let runtime = runtime(cli)?;
+    let operation = runtime.mail_operation(operation_id)?;
+    let review = approval_dialog::operation_review(&operation, chrono::Utc::now());
+    if !approval_dialog::request_dialog_approval(&review, &terminal_command)? {
+        return Err(MailError::invalid_input(
+            "operation approval was rejected or canceled by user",
+        ));
+    }
 
-    let output = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .output();
-
-    match output {
-        Ok(out) => {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                Ok(stdout.contains("批准发送"))
-            } else {
-                Ok(false)
-            }
-        }
-        Err(e) => Err(MailError::stable(
-            MailErrorCode::Internal,
-            format!("failed to execute osascript: {e}"),
-        )),
+    let approved_record = runtime.approve_operation(operation_id)?;
+    if apply {
+        let applied_record = runtime.apply_mail_operation(operation_id)?;
+        json_value(serde_json::json!({
+            "contract_version": CONTRACT_VERSION,
+            "operation_id": operation_id,
+            "approved": true,
+            "applied": true,
+            "result": applied_record,
+        }))
+    } else {
+        json_value(serde_json::json!({
+            "contract_version": CONTRACT_VERSION,
+            "operation_id": operation_id,
+            "approved": true,
+            "applied": false,
+            "operation": approved_record,
+        }))
     }
 }
 
@@ -1377,6 +1414,10 @@ fn handle_operation(cli: &Cli, command: &OperationCommand) -> Result<Value, Mail
             }
             json_value(runtime.approve_operation(operation_id)?)
         }
+        OperationCommand::RequestApproval {
+            operation_id,
+            apply,
+        } => handle_operation_request_approval(cli, operation_id, *apply),
         OperationCommand::Apply { operation_id } => {
             json_value(runtime(cli)?.apply_mail_operation(operation_id)?)
         }
@@ -1397,15 +1438,20 @@ fn handle_policy(cli: &Cli, command: &PolicyCommand) -> Result<Value, MailError>
             let mut policy: AccountPolicy =
                 read_json_input(input, MAX_POLICY_INPUT_BYTES, "account policy")?;
             policy.account_id.clone_from(account_id);
-            runtime.set_account_policy(policy.clone())?;
-            json_value(policy)
+            apply_policy_change(&runtime, policy)
         }
         PolicyCommand::Enable { account_id } => {
-            let policy = AccountPolicy::default_governed(account_id);
-            runtime.set_account_policy(policy.clone())?;
-            json_value(policy)
+            apply_policy_change(&runtime, AccountPolicy::default_governed(account_id))
         }
     }
+}
+
+fn apply_policy_change(runtime: &KirjeRuntime, policy: AccountPolicy) -> Result<Value, MailError> {
+    policy.validate()?;
+    let current = runtime.account_policy(&policy.account_id)?;
+    policy_gate::confirm_policy_change(&terminal::SystemTerminal, &current, &policy)?;
+    runtime.set_account_policy(policy.clone())?;
+    json_value(policy)
 }
 
 fn read_json_input<T: BoundedJsonInput>(
@@ -1576,6 +1622,12 @@ fn doctor_report(
     let index_path = resolve_index_path(custom_config.then_some(path.as_path()), index)?;
     let outbox_path = resolve_outbox_path(custom_config.then_some(path.as_path()), outbox)?;
     let configured_accounts = TomlAccountRepository::new(path.clone()).list()?.len();
+    let backend = CredentialBackendService::local(path.clone()).status()?;
+    let warnings = secret_backend::backend_warnings(&backend);
+    let (credential_store, backend_available) = match backend.backend {
+        CredentialBackend::Keychain => ("os_native", KeyringSecretStore::available()),
+        CredentialBackend::File => ("private_file", true),
+    };
     Ok(DoctorReport {
         name: "kirje",
         version: env!("CARGO_PKG_VERSION"),
@@ -1599,9 +1651,16 @@ fn doctor_report(
             exists: outbox_path.exists(),
             path: outbox_path.display().to_string(),
         },
-        credential_store: "os_native",
-        credential_store_backend_available: KeyringSecretStore::available(),
+        credential_store,
+        credential_store_backend_available: backend_available,
         credential_store_operation_check: "use_secret_set_or_account_status",
+        credential_backend: backend.backend,
+        credential_backend_source: backend.source,
+        credentials_file: FileStatus {
+            path: backend.credentials_file,
+            exists: backend.credentials_file_exists,
+        },
+        warnings,
     })
 }
 
@@ -1632,6 +1691,11 @@ fn schema_report() -> SchemaReport {
                 "secret set|delete <account-id>",
                 "interactive_local_secret_write",
                 "credential presence only",
+            ),
+            command(
+                "secret migrate --to <keychain|file>",
+                "local_secret_backend_migration",
+                "migrated account ids without credential values",
             ),
             command("mailbox list", "remote_read_only", "mailbox metadata"),
             command(
@@ -1708,7 +1772,12 @@ fn schema_report() -> SchemaReport {
             command(
                 "send request-approval <plan-id>",
                 "interactive_system_approval",
-                "native system dialog or interactive approval",
+                "native macOS approval dialog showing the full plan",
+            ),
+            command(
+                "operation request-approval <operation-id>",
+                "interactive_system_approval",
+                "native macOS approval dialog showing the full operation",
             ),
         ],
         stable_exit_codes: vec![

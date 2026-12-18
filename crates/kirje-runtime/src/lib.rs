@@ -27,6 +27,13 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod credential_backend;
+
+pub use credential_backend::{
+    CredentialBackend, CredentialBackendService, CredentialBackendSource, CredentialBackendStatus,
+    CredentialMigrationReport, credentials_path_for,
+};
+
 const CONFIG_VERSION: u16 = 1;
 const KEYRING_SERVICE: &str = "dev.kirje.mail";
 const MAX_ACCOUNTS: usize = 100;
@@ -107,6 +114,8 @@ pub trait SecretStore: Send + Sync {
 #[serde(deny_unknown_fields)]
 struct ConfigDocument {
     version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_backend: Option<CredentialBackend>,
     #[serde(default)]
     accounts: Vec<MailAccountConfig>,
     #[serde(default)]
@@ -117,6 +126,7 @@ impl Default for ConfigDocument {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            credential_backend: None,
             accounts: Vec::new(),
             policies: Vec::new(),
         }
@@ -155,6 +165,26 @@ impl TomlAccountRepository {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Return the explicitly configured credential backend, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns configuration read errors.
+    pub fn credential_backend(&self) -> Result<Option<CredentialBackend>, MailError> {
+        Ok(self.load()?.credential_backend)
+    }
+
+    /// Persist an explicit credential backend choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns configuration read or write errors.
+    pub fn set_credential_backend(&self, backend: CredentialBackend) -> Result<(), MailError> {
+        let (mut document, identity) = self.load_with_identity()?;
+        document.credential_backend = Some(backend);
+        self.save(&document, identity)
     }
 
     fn load(&self) -> Result<ConfigDocument, MailError> {
@@ -396,8 +426,11 @@ struct CredentialsDocument {
     credentials: std::collections::BTreeMap<String, String>,
 }
 
-/// Private, local-first credentials store protected by 0600 POSIX permissions.
-/// Avoids macOS Keychain access-control prompts and operates without D-Bus in headless environments.
+/// Private plaintext credentials file protected by `0600` POSIX permissions.
+///
+/// This backend is used only when the user selects it explicitly or when an
+/// existing installation already has a `credentials.toml`; diagnostics always
+/// report it. See [`CredentialBackendService`].
 #[derive(Clone, Debug)]
 pub struct FileSecretStore {
     path: PathBuf,
@@ -461,6 +494,31 @@ impl FileSecretStore {
     }
 }
 
+impl FileSecretStore {
+    /// Account ids with a stored credential, without exposing values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable credential-store error when the file cannot be read.
+    pub fn account_ids(&self) -> Result<Vec<String>, MailError> {
+        Ok(self.read()?.0.credentials.into_keys().collect())
+    }
+
+    /// Delete the credentials file when it holds no credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable credential-store error when the file cannot be read or removed.
+    pub fn remove_if_empty(&self) -> Result<bool, MailError> {
+        let (document, identity) = self.read()?;
+        if identity.is_none() || !document.credentials.is_empty() {
+            return Ok(false);
+        }
+        fs::remove_file(&self.path).map_err(|_| secret_store_error())?;
+        Ok(true)
+    }
+}
+
 impl SecretStore for FileSecretStore {
     fn set(&self, account_id: &str, secret: &SecretString) -> Result<(), MailError> {
         let (mut doc, identity) = self.read()?;
@@ -502,68 +560,6 @@ impl SecretStore for FileSecretStore {
     }
 }
 
-/// Composite store providing zero-prompt local private credentials first,
-/// with fallback to the OS keyring for backward compatibility.
-#[derive(Clone, Debug)]
-pub struct CompositeSecretStore {
-    file_store: FileSecretStore,
-    keyring_store: KeyringSecretStore,
-}
-
-impl CompositeSecretStore {
-    #[must_use]
-    pub fn new(credentials_path: PathBuf) -> Self {
-        Self {
-            file_store: FileSecretStore::new(credentials_path),
-            keyring_store: KeyringSecretStore,
-        }
-    }
-
-    #[must_use]
-    pub fn available(&self) -> bool {
-        true
-    }
-}
-
-impl SecretStore for CompositeSecretStore {
-    fn set(&self, account_id: &str, secret: &SecretString) -> Result<(), MailError> {
-        self.file_store.set(account_id, secret)?;
-        // Best-effort sync to OS keyring; ignore error so it never blocks or fails
-        let _ = self.keyring_store.set(account_id, secret);
-        Ok(())
-    }
-
-    fn get(&self, account_id: &str) -> Result<SecretString, MailError> {
-        // Priority 1: local private file store (silent, 0600 permission, zero OS keychain prompt)
-        if let Ok(secret) = self.file_store.get(account_id) {
-            return Ok(secret);
-        }
-        // Priority 2: fallback to OS keyring
-        self.keyring_store.get(account_id)
-    }
-
-    fn contains(&self, account_id: &str) -> Result<bool, MailError> {
-        if self.file_store.contains(account_id).unwrap_or(false) {
-            return Ok(true);
-        }
-        self.keyring_store.contains(account_id)
-    }
-
-    fn delete(&self, account_id: &str) -> Result<(), MailError> {
-        let res_file = self.file_store.delete(account_id);
-        let res_keyring = self.keyring_store.delete(account_id);
-        if res_file.is_ok() || res_keyring.is_ok() {
-            Ok(())
-        } else {
-            Err(MailError::new(
-                MailErrorCode::SecretMissing,
-                "no credential is stored for this account",
-                false,
-            ))
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct AccountStatus {
     pub account: MailAccountConfig,
@@ -582,8 +578,8 @@ pub struct KirjeRuntime {
 }
 
 impl KirjeRuntime {
-    /// Build the production runtime using local TOML configuration, the OS
-    /// credential store, and the Pimalaya IMAP adapter.
+    /// Build the production runtime using local TOML configuration, the active
+    /// credential backend, and the Pimalaya IMAP adapter.
     ///
     /// # Errors
     ///
@@ -622,13 +618,10 @@ impl KirjeRuntime {
         let index_path = resolve_index_path(custom_config.then_some(path.as_path()), index_path)?;
         let outbox_path =
             resolve_outbox_path(custom_config.then_some(path.as_path()), outbox_path)?;
-        let credentials_path = path.parent().map_or_else(
-            || PathBuf::from("credentials.toml"),
-            |parent| parent.join("credentials.toml"),
-        );
+        let secrets = CredentialBackendService::local(path.clone()).active_store()?;
         Ok(Self::with_services_and_mutator(
             Arc::new(TomlAccountRepository::new(path)),
-            Arc::new(CompositeSecretStore::new(credentials_path)),
+            secrets,
             Arc::new(kirje_protocol::PimalayaImapReader),
             Arc::new(kirje_protocol::PimalayaImapReader),
             Arc::new(kirje_store::SqliteMessageIndex::open(index_path)?),
@@ -739,7 +732,7 @@ impl KirjeRuntime {
         })
     }
 
-    /// Persist a secret in the OS credential store.
+    /// Persist a secret in the active credential backend.
     ///
     /// # Errors
     ///
@@ -754,7 +747,7 @@ impl KirjeRuntime {
         self.secrets.set(account_id, secret)
     }
 
-    /// Delete a secret from the OS credential store.
+    /// Delete a secret from the active credential backend.
     ///
     /// # Errors
     ///
@@ -1467,7 +1460,11 @@ impl KirjeRuntime {
         }
     }
 
-    /// Set or update the policy for an account using owner authority.
+    /// Persist the policy for an account.
+    ///
+    /// This service does not check who is asking. Every interface must require
+    /// human presence before persisting a policy that
+    /// [`AccountPolicy::widens`] the current one; MCP exposes no policy writes.
     ///
     /// # Errors
     ///

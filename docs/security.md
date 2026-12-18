@@ -13,12 +13,43 @@ Kirje therefore separates the following boundaries:
 The ledger binds approval to the exact account, operation kind, scoped message
 reference, payload digest, and expiration time. Send plans additionally bind
 recipients, subject, text/HTML bodies, attachment summaries, and Message-ID.
-Changing any field creates a new plan. Approval is available only through an
-interactive CLI TTY; MCP cannot approve.
+Changing any field creates a new plan. Approval is available only through a
+human-presence surface: an interactive CLI TTY (`send approve`,
+`operation approve`) or, on macOS, the native approval dialog
+(`send request-approval`, `operation request-approval`). MCP cannot approve.
 
-Secrets are referenced from an OS keyring, secret manager, or protected file
-descriptor. They are never accepted as positional or flag values and never
-appear in JSON output.
+The approval dialog shows the sending account, To, Cc, Bcc, subject, plain-text
+body, attachment names, sizes, and SHA-256 prefixes, the plan digest, and the
+expiry; operation dialogs show the operation kind, account, mailbox, UID and
+UIDVALIDITY, flag value or destination, payload digest, and expiry. The dialog
+script is a fixed constant and every displayed value is passed as a process
+argument, never as script source. Control and bidirectional-formatting
+characters are neutralized. Content too long for the dialog, and HTML bodies,
+are truncated or omitted with an explicit notice to review in the terminal. The
+default button is always reject, and the dialog closes unanswered before the
+plan expires. Other platforms return `approval_surface_unavailable` and require
+terminal approval.
+
+Credentials are stored in exactly one backend. The OS credential store (macOS
+Keychain, Windows Credential Manager, or Secret Service) is the default. A
+private plaintext `credentials.toml` with mode `0600` is used only when the user
+selects `credential_backend = "file"` in the account configuration, or when an
+installation already has that file and no backend is configured; Kirje never
+migrates credentials silently. `kirje doctor` always reports the active backend
+and why it was selected, and warns with a remedy whenever the plaintext file is
+in use. `kirje secret migrate --to keychain|file` copies and verifies every
+credential, records the explicit setting, and then deletes the source copies;
+a failure before the setting is recorded removes the partial copies. Moving to
+the plaintext file requires typed confirmation at an interactive terminal.
+Credentials are never accepted as positional or flag values and never appear in
+JSON output, logs, or MCP payloads. MCP exposes no credential or backend tools.
+
+Account policy starts read-only. Any change that grants more permission
+(enabling remote writes, permitting another operation, recipient rule, or
+mailbox, or raising or removing a limit) requires stdin and stderr to be a TTY
+and the human to type the account id; otherwise Kirje returns
+`human_presence_required`. Tightening a policy needs no confirmation. MCP
+exposes no policy tools.
 
 Kirje accepts only implicit TLS or mandatory STARTTLS for IMAP and SMTP. It
 opens mailboxes with `EXAMINE` for reads and uses bounded `BODY.PEEK[]` fetches
@@ -26,7 +57,7 @@ to avoid changing `\\Seen`. Scoped references are rejected when UIDVALIDITY
 changes. Raw messages are limited to 10 MiB, decoded bodies are bounded, and
 HTML is sanitized.
 
-Remote mailbox writes require a plan, CLI TTY approval, and an atomic ledger
+Remote mailbox writes require a plan, human approval, and an atomic ledger
 claim before the IMAP mutator is invoked. Flag changes use `UID STORE`.
 Move/archive uses `UID MOVE` when the server advertises it, otherwise `UID COPY`
 followed by `UID STORE \\Deleted`. Safe delete resolves a server-declared

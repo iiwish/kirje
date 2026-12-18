@@ -738,6 +738,8 @@ pub enum MailErrorCode {
     StoreMigration,
     SendPlanNotFound,
     SendPlanState,
+    HumanPresenceRequired,
+    ApprovalSurfaceUnavailable,
     Internal,
 }
 
@@ -898,6 +900,8 @@ const fn serde_variant_name(code: MailErrorCode) -> &'static str {
         MailErrorCode::StoreWrite => "store_write",
         MailErrorCode::StoreMigration => "store_migration",
         MailErrorCode::SendPlanNotFound => "send_plan_not_found",
+        MailErrorCode::HumanPresenceRequired => "human_presence_required",
+        MailErrorCode::ApprovalSurfaceUnavailable => "approval_surface_unavailable",
         MailErrorCode::SendPlanState => "send_plan_state",
         MailErrorCode::Internal => "internal",
     }
