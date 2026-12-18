@@ -111,16 +111,25 @@ kirje account check personal --pretty
 
 ### 3. One-Click MCP Client Setup
 
-Skip manual JSON editing. Automatically configure Claude Desktop, Cursor, Zed, or Cline in one command:
+Skip manual config editing. Kirje configures Claude Desktop, Claude Code, Codex,
+Cursor, Zed, and Cline. Every command previews first and writes only with
+`--apply`:
 
 ```bash
-# Configure a specific client
-kirje mcp install --client claude-desktop
-kirje mcp install --client cursor
+# Preview, then apply, for one client
+kirje mcp install --client claude-code
+kirje mcp install --client claude-code --apply
 
-# Or configure all detected clients at once (use --dry-run to preview)
-kirje mcp install --client all
+# Preview or apply for every detected client
+kirje mcp install --client all --apply
+
+# Remove the kirje entry again
+kirje mcp uninstall --client codex --apply
 ```
+
+Comments and formatting in JSONC and TOML files are kept, a file that cannot be
+parsed is never rewritten, and the previous file is saved as `<file>.kirje.bak`
+before an atomic replace. Claude Code is changed through `claude mcp`.
 
 ---
 

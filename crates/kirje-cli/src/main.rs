@@ -1,3 +1,5 @@
+mod mcp_install;
+
 use std::{
     io::{self, IsTerminal as _},
     path::{Path, PathBuf},
@@ -456,28 +458,10 @@ enum PolicyCommand {
 enum McpCommand {
     /// Start the typed MCP server over standard input/output.
     Serve,
-    /// Install or update kirje MCP configuration into popular AI agent clients.
-    Install {
-        /// Target agent client platform.
-        #[arg(long, default_value = "claude-desktop")]
-        client: McpClientTarget,
-        /// Explicit config path override.
-        #[arg(long)]
-        config_path: Option<PathBuf>,
-        /// Inspect changes without modifying configuration files.
-        #[arg(long)]
-        dry_run: bool,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum McpClientTarget {
-    ClaudeDesktop,
-    Cursor,
-    Zed,
-    Cline,
-    All,
+    /// Preview (default) or apply adding kirje to an AI client's MCP configuration.
+    Install(mcp_install::McpConfigArgs),
+    /// Preview (default) or apply removing kirje from an AI client's MCP configuration.
+    Uninstall(mcp_install::McpConfigArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -668,11 +652,12 @@ fn execute_local(cli: &Cli) -> Result<Value, MailError> {
         Command::Policy { command } => handle_policy(cli, command),
         Command::Mcp { command } => match command {
             McpCommand::Serve => unreachable!("MCP serve handled before local dispatch"),
-            McpCommand::Install {
-                client,
-                config_path,
-                dry_run,
-            } => handle_mcp_install(*client, config_path.clone(), *dry_run),
+            McpCommand::Install(args) => {
+                mcp_install::handle(mcp_install::McpConfigOperation::Install, args)
+            }
+            McpCommand::Uninstall(args) => {
+                mcp_install::handle(mcp_install::McpConfigOperation::Uninstall, args)
+            }
         },
     }
 }
@@ -1103,241 +1088,6 @@ fn handle_operation_request_approval(
     }
 }
 
-#[derive(Serialize)]
-struct McpInstallItem {
-    client: McpClientTarget,
-    config_path: PathBuf,
-    status: &'static str,
-    server_name: &'static str,
-    command: String,
-    args: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct McpInstallOutput {
-    contract_version: &'static str,
-    success: bool,
-    results: Vec<McpInstallItem>,
-}
-
-fn resolve_client_configs(
-    target: McpClientTarget,
-    override_path: Option<PathBuf>,
-) -> Result<Vec<(McpClientTarget, PathBuf)>, MailError> {
-    if let Some(path) = override_path {
-        if target == McpClientTarget::All {
-            return Err(MailError::invalid_input(
-                "--config-path cannot be specified when target is 'all'",
-            ));
-        }
-        return Ok(vec![(target, path)]);
-    }
-
-    let base_dirs = directories::BaseDirs::new().ok_or_else(|| {
-        MailError::stable(
-            MailErrorCode::Internal,
-            "failed to resolve user home directory",
-        )
-    })?;
-    let home = base_dirs.home_dir();
-
-    let resolve_one = |t: McpClientTarget| -> Result<PathBuf, MailError> {
-        #[cfg(target_os = "macos")]
-        let path = match t {
-            McpClientTarget::ClaudeDesktop => {
-                home.join("Library/Application Support/Claude/claude_desktop_config.json")
-            }
-            McpClientTarget::Cursor => home.join(".cursor/mcp.json"),
-            McpClientTarget::Zed => home.join(".config/zed/settings.json"),
-            McpClientTarget::Cline => home.join("Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"),
-            McpClientTarget::All => unreachable!(),
-        };
-
-        #[cfg(target_os = "linux")]
-        let path = match t {
-            McpClientTarget::ClaudeDesktop => home.join(".config/Claude/claude_desktop_config.json"),
-            McpClientTarget::Cursor => home.join(".cursor/mcp.json"),
-            McpClientTarget::Zed => home.join(".config/zed/settings.json"),
-            McpClientTarget::Cline => home.join(".config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"),
-            McpClientTarget::All => unreachable!(),
-        };
-
-        #[cfg(target_os = "windows")]
-        let path = match t {
-            McpClientTarget::ClaudeDesktop => base_dirs
-                .config_dir()
-                .join("Claude/claude_desktop_config.json"),
-            McpClientTarget::Cursor => home.join(".cursor/mcp.json"),
-            McpClientTarget::Zed => home.join(".config/zed/settings.json"),
-            McpClientTarget::Cline => base_dirs.config_dir().join(
-                "Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
-            ),
-            McpClientTarget::All => unreachable!(),
-        };
-
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        let path = home.join(format!(
-            ".config/{}/mcp.json",
-            format!("{t:?}").to_lowercase()
-        ));
-
-        Ok(path)
-    };
-
-    match target {
-        McpClientTarget::All => Ok(vec![
-            (
-                McpClientTarget::ClaudeDesktop,
-                resolve_one(McpClientTarget::ClaudeDesktop)?,
-            ),
-            (
-                McpClientTarget::Cursor,
-                resolve_one(McpClientTarget::Cursor)?,
-            ),
-            (McpClientTarget::Zed, resolve_one(McpClientTarget::Zed)?),
-            (McpClientTarget::Cline, resolve_one(McpClientTarget::Cline)?),
-        ]),
-        single => Ok(vec![(single, resolve_one(single)?)]),
-    }
-}
-
-fn handle_mcp_install(
-    client: McpClientTarget,
-    config_path: Option<PathBuf>,
-    dry_run: bool,
-) -> Result<Value, MailError> {
-    let targets = resolve_client_configs(client, config_path)?;
-    let command_bin = std::env::current_exe().ok().map_or_else(
-        || "kirje".to_string(),
-        |p| {
-            let s = p.to_string_lossy().to_string();
-            if s.contains("/target/") {
-                "kirje".to_string()
-            } else {
-                s
-            }
-        },
-    );
-    let args = vec!["mcp".to_string(), "serve".to_string()];
-
-    let mut results = Vec::new();
-
-    for (target, path) in targets {
-        let item = update_single_client_config(target, path, &command_bin, &args, dry_run)?;
-        results.push(item);
-    }
-
-    json_value(McpInstallOutput {
-        contract_version: CONTRACT_VERSION,
-        success: true,
-        results,
-    })
-}
-
-fn update_single_client_config(
-    target: McpClientTarget,
-    path: PathBuf,
-    command_bin: &str,
-    args: &[String],
-    dry_run: bool,
-) -> Result<McpInstallItem, MailError> {
-    let mut existing_val = if path.exists() {
-        let content = std::fs::read_to_string(&path).map_err(|e| {
-            MailError::stable(
-                MailErrorCode::Internal,
-                format!("failed to read config {}: {e}", path.display()),
-            )
-        })?;
-        serde_json::from_str::<Value>(&content).unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
-
-    if !existing_val.is_object() {
-        existing_val = serde_json::json!({});
-    }
-
-    let obj = existing_val.as_object_mut().expect("must be object");
-    let mut status = "installed";
-
-    if target == McpClientTarget::Zed {
-        let context_servers = obj
-            .entry("context_servers")
-            .or_insert_with(|| serde_json::json!({}));
-        if !context_servers.is_object() {
-            *context_servers = serde_json::json!({});
-        }
-        let cs_map = context_servers.as_object_mut().expect("must be object");
-        if cs_map.contains_key("kirje") {
-            status = "updated";
-        }
-        cs_map.insert(
-            "kirje".to_string(),
-            serde_json::json!({
-                "command": {
-                    "path": command_bin,
-                    "args": args
-                }
-            }),
-        );
-    } else {
-        let mcp_servers = obj
-            .entry("mcpServers")
-            .or_insert_with(|| serde_json::json!({}));
-        if !mcp_servers.is_object() {
-            *mcp_servers = serde_json::json!({});
-        }
-        let ms_map = mcp_servers.as_object_mut().expect("must be object");
-        if ms_map.contains_key("kirje") {
-            status = "updated";
-        }
-        ms_map.insert(
-            "kirje".to_string(),
-            serde_json::json!({
-                "command": command_bin,
-                "args": args
-            }),
-        );
-    }
-
-    if dry_run {
-        status = "dry_run";
-    } else {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                MailError::stable(
-                    MailErrorCode::Internal,
-                    format!(
-                        "failed to create parent directory {}: {e}",
-                        parent.display()
-                    ),
-                )
-            })?;
-        }
-        let formatted = serde_json::to_string_pretty(&existing_val).map_err(|e| {
-            MailError::stable(
-                MailErrorCode::Internal,
-                format!("failed to serialize JSON: {e}"),
-            )
-        })?;
-        std::fs::write(&path, formatted).map_err(|e| {
-            MailError::stable(
-                MailErrorCode::Internal,
-                format!("failed to write config {}: {e}", path.display()),
-            )
-        })?;
-    }
-
-    Ok(McpInstallItem {
-        client: target,
-        config_path: path,
-        status,
-        server_name: "kirje",
-        command: command_bin.to_string(),
-        args: args.to_vec(),
-    })
-}
-
 const MAX_SEND_INPUT_BYTES: usize = 24 * 1024 * 1024;
 const MAX_OPERATION_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_DRAFT_INPUT_BYTES: usize = 24 * 1024 * 1024;
@@ -1760,9 +1510,14 @@ fn schema_report() -> SchemaReport {
             ),
             command("mcp serve", "governed_send_tools", "MCP stdio transport"),
             command(
-                "mcp install",
+                "mcp install [--client <client>] [--apply]",
                 "agent_client_configuration",
-                "automatic MCP configuration installer for AI clients",
+                "preview, then atomically add kirje to an AI client's MCP configuration",
+            ),
+            command(
+                "mcp uninstall [--client <client>] [--apply]",
+                "agent_client_configuration",
+                "preview, then atomically remove kirje from an AI client's MCP configuration",
             ),
             command(
                 "message triage",
@@ -1923,36 +1678,5 @@ mod tests {
 
         assert!(list.is_ok());
         assert!(show.is_ok());
-    }
-
-    #[test]
-    fn mcp_install_dry_run_and_real_write_behave_deterministically() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let fake_config = temp_dir.path().join("fake_claude.json");
-        let result = handle_mcp_install(
-            McpClientTarget::ClaudeDesktop,
-            Some(fake_config.clone()),
-            true,
-        )
-        .expect("mcp install dry-run");
-        assert_eq!(result["success"], true);
-        assert_eq!(result["results"][0]["status"], "dry_run");
-        assert!(!fake_config.exists());
-
-        let write_result = handle_mcp_install(
-            McpClientTarget::ClaudeDesktop,
-            Some(fake_config.clone()),
-            false,
-        )
-        .expect("mcp install real write");
-        assert_eq!(write_result["results"][0]["status"], "installed");
-        assert!(fake_config.exists());
-
-        let content = std::fs::read_to_string(&fake_config).expect("read");
-        let parsed: serde_json::Value = serde_json::from_str(&content).expect("parse json");
-        assert_eq!(
-            parsed["mcpServers"]["kirje"]["args"],
-            serde_json::json!(["mcp", "serve"])
-        );
     }
 }

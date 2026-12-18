@@ -740,6 +740,11 @@ pub enum MailErrorCode {
     SendPlanState,
     HumanPresenceRequired,
     ApprovalSurfaceUnavailable,
+    ClientConfigRead,
+    ClientConfigWrite,
+    ClientConfigInvalid,
+    ClientConfigConflict,
+    ClientCliFailed,
     Internal,
 }
 
@@ -903,6 +908,11 @@ const fn serde_variant_name(code: MailErrorCode) -> &'static str {
         MailErrorCode::HumanPresenceRequired => "human_presence_required",
         MailErrorCode::ApprovalSurfaceUnavailable => "approval_surface_unavailable",
         MailErrorCode::SendPlanState => "send_plan_state",
+        MailErrorCode::ClientConfigRead => "client_config_read",
+        MailErrorCode::ClientConfigWrite => "client_config_write",
+        MailErrorCode::ClientConfigInvalid => "client_config_invalid",
+        MailErrorCode::ClientConfigConflict => "client_config_conflict",
+        MailErrorCode::ClientCliFailed => "client_cli_failed",
         MailErrorCode::Internal => "internal",
     }
 }

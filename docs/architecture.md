@@ -13,7 +13,7 @@ Agent harness
  local-io  keyring    kirje-core ports
                          /       \
               kirje-protocol   kirje-store
-               (IMAP + SMTP)   (index, ledger, authority)
+               (IMAP + SMTP)   (index, ledger)
 ```
 
 The CLI is the durable automation contract. MCP maps typed tools to the same
@@ -40,8 +40,6 @@ application services and must not become a second implementation.
 - `kirje-local-io`: final-component no-follow opens, open-handle identity,
   limit-plus-one reads, and private atomic replacement for local input and
   configuration files.
-- `kirje-credential`: unpublished delete-only keyring boundary used directly
-  only by `kirje-store`; it cannot read, copy, export, or set a credential.
 - `kirje-cli`: versioned JSON envelope, local attachment import, interactive
   secret setup, and the only approval surface for send and mailbox operations.
 - `kirje-mcp`: compact typed tools with explicit local-write and remote-write
@@ -74,6 +72,6 @@ mail relay from the core architecture.
 ## Stable Contract and Compatibility
 
 For details on the 1.x version matrix, JSON schema stability, SQLite schema versions
-(`authority` v1, `index` v2, `outbox` v3), downgrade rejection, and backup/restore
+(`index` v2, `outbox` v3), downgrade rejection, and backup/restore
 procedures, see [compatibility.md](compatibility.md).
 
