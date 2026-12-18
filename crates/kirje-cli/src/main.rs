@@ -522,6 +522,7 @@ struct DoctorReport {
     credential_backend: CredentialBackend,
     credential_backend_source: kirje_runtime::CredentialBackendSource,
     credentials_file: FileStatus,
+    credentials_file_state: kirje_runtime::CredentialsFileState,
     warnings: Vec<String>,
 }
 
@@ -1376,7 +1377,10 @@ fn doctor_report(
     let warnings = secret_backend::backend_warnings(&backend);
     let (credential_store, backend_available) = match backend.backend {
         CredentialBackend::Keychain => ("os_native", KeyringSecretStore::available()),
-        CredentialBackend::File => ("private_file", true),
+        CredentialBackend::File => (
+            "private_file",
+            backend.credentials_file_state != kirje_runtime::CredentialsFileState::Invalid,
+        ),
     };
     Ok(DoctorReport {
         name: "kirje",
@@ -1410,6 +1414,7 @@ fn doctor_report(
             path: backend.credentials_file,
             exists: backend.credentials_file_exists,
         },
+        credentials_file_state: backend.credentials_file_state,
         warnings,
     })
 }
