@@ -4,7 +4,7 @@
   <p><strong>为 AI Agent 而生的安全、本地优先邮件引擎（CLI &amp; MCP Server）</strong></p>
   <p>
     让 Claude Desktop、Cursor、Zed 与自主 Agent 安全接管你的真实邮箱。<br />
-    零云端中继 · 彻底免疫 Prompt 注入 · 原生适配 163 / QQ / Gmail / 企业 IMAP
+    零云端中继 · 发信删信须人工审批 · 原生适配 163 / QQ / Gmail / 企业 IMAP
   </p>
 
   <p>
@@ -36,10 +36,10 @@
 
 | 核心维度 | **Kirje (Rust 本地引擎)** | 开源简易 IMAP MCP | 云端托管 Agent 邮箱 |
 | :--- | :--- | :--- | :--- |
-| **防 Prompt 注入拦截** | ✅ **不可变 Plan → Approve → Apply** | ❌ 无防线，LLM 可直接发信/删信 | ❌ 仅 API Key 鉴权 |
+| **防 Prompt 注入越权** | ✅ **不可变 Plan → 人工 Approve → Apply** | ❌ 无防线，LLM 可直接发信/删信 | ❌ 仅 API Key 鉴权 |
 | **数据隐私与控制权** | ✅ **100% 本地运行，零云端中继** | ✅ 本地运行 | ❌ 邮件全量经过第三方云端 |
 | **接管已有主力邮箱** | ✅ **直接接入存量个人/企业邮箱** | ✅ 支持部分 | ❌ 仅能分配新域名地址 |
-| **凭证隔离与弹窗体验** | ✅ **`0600` 私有文件存储（零弹窗）** | ❌ 密码明文写在 MCP JSON 中 | 云端 API Token |
+| **凭证隔离** | ✅ **默认存系统凭据库，不进 Agent 进程** | ❌ 密码明文写在 MCP JSON 中 | 云端 API Token |
 | **国内邮箱握手适配** | ✅ **原生修复 RFC 2971 & Coremail** | ❌ 163 / QQ 经常连接被拒 | — 不适用 |
 | **上下文 Token 优化** | ✅ **HTML 清洗脱水 + 一键早报分类** | ❌ 原始 HTML 极易撑爆上下文 | 部分支持 |
 
@@ -102,7 +102,7 @@ kirje account discover you@163.com --pretty
 # 在本地保存账号配置（不含密钥）
 kirje account add personal you@163.com
 
-# 交互式加密写入授权码（写入 0600 私有仓，零系统弹窗）
+# 在终端交互输入授权码（默认存入系统凭据库）
 kirje secret set personal
 
 # 验证 TLS 连通性与 IMAP/SMTP 握手认证
@@ -190,8 +190,7 @@ Kirje 共提供 **26 个任务级 MCP 工具**：
 ```text
 crates/
 ├── kirje-core        # 服务商中立的领域契约、安全边界、早报分类与邮箱预设
-├── kirje-protocol    # IMAP / SMTP / JMAP 协议适配器（含 RFC 2971 与 Coremail 修复）
-├── kirje-credential  # 0600 私有文件凭证仓与系统钥匙串抽象
+├── kirje-protocol    # IMAP / SMTP 协议适配器（含 RFC 2971 与 Coremail 修复）
 ├── kirje-local-io    # 安全原子文件读写与路径/软链接防护
 ├── kirje-store       # 事务级 SQLite 元数据索引、游标与统一操作账本
 ├── kirje-runtime     # 驱动 CLI 与 MCP 的统一应用服务层

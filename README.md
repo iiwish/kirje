@@ -4,7 +4,7 @@
   <p><strong>The Safe, Local-First Email CLI &amp; MCP Engine Built for AI Agents</strong></p>
   <p>
     Give Claude Desktop, Cursor, Zed, and autonomous agents safe access to your real inbox.<br />
-    Zero cloud relay. Immune to prompt injection. Native 163 / QQ / Gmail / IMAP support.
+    Zero cloud relay. Human approval for every send and delete. Native 163 / QQ / Gmail / IMAP support.
   </p>
 
   <p>
@@ -36,10 +36,10 @@ Connecting an LLM directly to your primary email inbox with naive scripts or hos
 
 | Capability | **Kirje (Rust Local Engine)** | Naive Open-Source MCP | Hosted Agent Email APIs |
 | :--- | :--- | :--- | :--- |
-| **Prompt Injection Defense** | ✅ **Immutable Plan → Approve → Apply** | ❌ None (LLM sends/deletes directly) | ❌ API key only |
+| **Prompt Injection Containment** | ✅ **Immutable Plan → Human Approve → Apply** | ❌ None (LLM sends/deletes directly) | ❌ API key only |
 | **Privacy & Data Ownership** | ✅ **100% Local-First, zero cloud relay** | ✅ Local | ❌ Routed via 3rd-party cloud |
 | **Existing Personal Inbox** | ✅ **Connects to your real accounts** | ✅ Partial | ❌ New domain addresses only |
-| **Secret Isolation** | ✅ **`0600` private store (0 OS popups)** | ❌ Plaintext in MCP JSON / env | Cloud API Token |
+| **Secret Isolation** | ✅ **OS credential store by default, never in the agent process** | ❌ Plaintext in MCP JSON / env | Cloud API Token |
 | **Global & China Mail Quirks** | ✅ **Native RFC 2971 & Coremail fixes** | ❌ Fails 163 / QQ handshakes often | — N/A |
 | **Token Efficiency** | ✅ **HTML sanitization + `message_triage`** | ❌ Raw HTML blows up LLM context | Partial |
 
@@ -102,7 +102,7 @@ kirje account discover you@163.com --pretty
 # Register account locally (non-secret config)
 kirje account add personal you@163.com
 
-# Store your app password securely (interactive TTY prompt, 0600 file store)
+# Store your app password (interactive TTY prompt, OS credential store by default)
 kirje secret set personal
 
 # Verify TLS, IMAP handshake & authentication
@@ -193,8 +193,7 @@ For autonomous agents, an installable Agent Skill is included at [`skills/kirje/
 ```text
 crates/
 ├── kirje-core        # Provider-neutral domain contracts, bounds, triage & presets
-├── kirje-protocol    # IMAP / SMTP / JMAP adapters (RFC 2971 & Coremail fixes)
-├── kirje-credential  # Private 0600 FileSecretStore & OS keyring abstraction
+├── kirje-protocol    # IMAP / SMTP adapters (RFC 2971 & Coremail fixes)
 ├── kirje-local-io    # Safe atomic file I/O & symlink/boundary guards
 ├── kirje-store       # Transactional SQLite index, sync cursors & unified ledger
 ├── kirje-runtime     # Shared application services for CLI and MCP

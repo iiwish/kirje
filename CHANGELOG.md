@@ -4,6 +4,41 @@ All notable changes to Kirje are documented here. The project follows Semantic
 Versioning and uses prerelease versions while the stable 1.0 contract is being
 completed.
 
+## [Unreleased]
+
+### Added
+
+- `kirje operation request-approval` shows governed mailbox operations in the
+  native macOS approval dialog.
+- `credential_backend = "keychain" | "file"` and
+  `kirje secret migrate --to keychain|file`; `kirje doctor` reports the active
+  backend and warns on the plaintext file backend.
+- `kirje mcp install` supports Claude Code and Codex, previews changes by
+  default, writes only with `--apply`, and `kirje mcp uninstall` removes the
+  entry.
+- Stable error codes `human_presence_required`, `approval_surface_unavailable`,
+  `client_config_read`, `client_config_write`, `client_config_invalid`,
+  `client_config_conflict`, and `client_cli_failed`.
+
+### Changed
+
+- New installations store credentials in the OS credential store; existing
+  `credentials.toml` installations keep the file backend until migrated.
+- Widening an account policy requires an interactive terminal and typed
+  account confirmation.
+- `kirje mcp install` preserves JSONC comments and TOML formatting, writes
+  atomically with a `.kirje.bak` backup, and refuses unparseable files.
+- Release builds use LTO with a single codegen unit.
+- Removed the unwired owner-authority and credential-cleanup modules.
+
+### Security
+
+- The macOS approval dialog passes all plan content through `argv` instead of
+  script source, closing an AppleScript injection, and shows To, Cc, Bcc, body,
+  attachments, digest, and expiry.
+- Updated `lettre` and `serde_json` for RUSTSEC-2026-0649, 0650, 0659, and
+  0665–0669.
+
 ## [1.0.0-alpha.1] - 2026-09-04
 
 ### Added

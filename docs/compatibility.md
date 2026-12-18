@@ -11,7 +11,7 @@
 | **Kirje 发布版本** | `1.0.0` (Semantic Versioning) | 1.x 生命周期内遵循语义化版本，保证不发生破坏性接口破坏。 |
 | **JSON 命令信封** | `contract_version: "2026-09-04.1"` | CLI 与 MCP 通用的根 JSON 信封结构（包含 `contract_version`, `ok`, `data` / `error`）。 |
 | **退出代码 (Exit Codes)** | `0`, `1`, `2` | `0`: 成功；`1`: 运行时执行失败/业务拒绝；`2`: 命令行输入无效/格式不合法。 |
-| **MCP 工具契约** | `25 个受控工具` (RMCP Server) | 包含 25 个类型安全的任务级工具，完全禁止审批工具（严防提权绕过）。 |
+| **MCP 工具契约** | `26 个受控工具` (RMCP Server) | 包含 26 个类型安全的任务级工具，完全禁止审批工具（严防提权绕过）。 |
 | **本地邮箱索引 (Mailbox Index)** | `user_version = 2` | 包含增量游标、软删除 Tombstones、线程图索引与分页排序。 |
 | **统一发件与操作账本 (Outbox Ledger)** | `user_version = 3` | 包含两阶段审批、幂等申领、不可变审计轨迹、`needs_attention` 与 `reconciled` 对账状态。 |
 
