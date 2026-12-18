@@ -745,6 +745,10 @@ pub enum MailErrorCode {
     ClientConfigInvalid,
     ClientConfigConflict,
     ClientCliFailed,
+    OperationKindMismatch,
+    ApprovalReviewIncomplete,
+    ClientConfigUnsupportedEntry,
+    ClientConfigRecoveryRequired,
     Internal,
 }
 
@@ -913,6 +917,10 @@ const fn serde_variant_name(code: MailErrorCode) -> &'static str {
         MailErrorCode::ClientConfigInvalid => "client_config_invalid",
         MailErrorCode::ClientConfigConflict => "client_config_conflict",
         MailErrorCode::ClientCliFailed => "client_cli_failed",
+        MailErrorCode::OperationKindMismatch => "operation_kind_mismatch",
+        MailErrorCode::ApprovalReviewIncomplete => "approval_review_incomplete",
+        MailErrorCode::ClientConfigUnsupportedEntry => "client_config_unsupported_entry",
+        MailErrorCode::ClientConfigRecoveryRequired => "client_config_recovery_required",
         MailErrorCode::Internal => "internal",
     }
 }

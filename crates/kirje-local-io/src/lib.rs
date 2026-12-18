@@ -406,6 +406,7 @@ fn sync_parent(parent: &OpenedParent) -> Result<(), BoundaryError> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 const fn sync_parent(_parent: &OpenedParent) -> Result<(), BoundaryError> {
     // Windows does not provide a portable directory fsync operation. The
     // temporary file itself is durable before the atomic replacement.

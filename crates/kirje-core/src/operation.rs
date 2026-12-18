@@ -174,6 +174,37 @@ pub enum MailOperationKind {
     Delete,
 }
 
+impl MailOperationKind {
+    /// Every mailbox operation kind.
+    pub const ALL: [Self; 5] = [
+        Self::SetRead,
+        Self::SetStarred,
+        Self::Move,
+        Self::Archive,
+        Self::Delete,
+    ];
+
+    /// The `kind` value this operation has in the operation ledger.
+    #[must_use]
+    pub const fn ledger_kind(self) -> &'static str {
+        match self {
+            Self::SetRead => "set_read",
+            Self::SetStarred => "set_starred",
+            Self::Move => "move",
+            Self::Archive => "archive",
+            Self::Delete => "delete",
+        }
+    }
+
+    /// Parse a ledger `kind`; `send`, `draft`, and unknown kinds are `None`.
+    #[must_use]
+    pub fn from_ledger_kind(kind: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.ledger_kind() == kind)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MailboxOperationRequest {

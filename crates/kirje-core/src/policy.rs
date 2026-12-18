@@ -95,7 +95,9 @@ impl AccountPolicy {
         let recipients_widen = restriction_widens(
             &self.recipient_allowlist,
             &current.recipient_allowlist,
-            |candidate, existing| candidate.trim().eq_ignore_ascii_case(existing.trim()),
+            |candidate, existing| {
+                RecipientRule::parse(existing).covers(&RecipientRule::parse(candidate))
+            },
         );
         let mailboxes_widen = restriction_widens(
             &self.mailbox_allowlist,
@@ -127,7 +129,8 @@ impl AccountPolicy {
     /// # Errors
     ///
     /// Returns [`MailErrorCode::UnsupportedCapability`] if remote write is disabled or a recipient is forbidden,
-    /// or [`MailErrorCode::ResourceLimit`] if recipient count exceeds limits.
+    /// or [`MailErrorCode::ResourceLimit`] if the recipient count or the
+    /// [`SendRequest::estimated_message_bytes`] exceed the policy limits.
     pub fn check_send(&self, request: &SendRequest) -> Result<(), MailError> {
         if !self.allow_remote_write {
             return Err(MailError::new(
@@ -153,21 +156,27 @@ impl AccountPolicy {
             ));
         }
 
+        if let Some(limit) = self.max_send_bytes {
+            let estimated = request.estimated_message_bytes();
+            if estimated > limit {
+                return Err(MailError::new(
+                    MailErrorCode::ResourceLimit,
+                    format!(
+                        "send request is about {estimated} bytes, exceeding the policy limit of {limit} bytes"
+                    ),
+                    false,
+                ));
+            }
+        }
+
         if !self.recipient_allowlist.is_empty() {
             let all_recipients = request.to.iter().chain(&request.cc).chain(&request.bcc);
 
             for recipient in all_recipients {
-                let email = recipient.email.to_ascii_lowercase();
-                let allowed = self.recipient_allowlist.iter().any(|allowed_rule| {
-                    let rule = allowed_rule.trim().to_ascii_lowercase();
-                    if rule.starts_with('@') {
-                        email.ends_with(&rule)
-                    } else if rule.contains('@') {
-                        email == rule
-                    } else {
-                        email.ends_with(&format!("@{rule}"))
-                    }
-                });
+                let allowed = self
+                    .recipient_allowlist
+                    .iter()
+                    .any(|rule| RecipientRule::parse(rule).matches(&recipient.email));
 
                 if !allowed {
                     return Err(MailError::new(
@@ -245,6 +254,49 @@ impl AccountPolicy {
         }
 
         Ok(())
+    }
+}
+
+/// One recipient allowlist entry, normalized exactly as enforcement reads it.
+///
+/// `@domain` and a bare `domain` both admit every address whose text ends with
+/// `@domain`; any other value containing `@` admits that exact address. All
+/// comparisons are ASCII case-insensitive after trimming.
+enum RecipientRule {
+    /// Admits addresses ending with this suffix, which starts with `@`.
+    Suffix(String),
+    /// Admits exactly this address.
+    Exact(String),
+}
+
+impl RecipientRule {
+    fn parse(rule: &str) -> Self {
+        let rule = rule.trim().to_ascii_lowercase();
+        if rule.starts_with('@') {
+            Self::Suffix(rule)
+        } else if rule.contains('@') {
+            Self::Exact(rule)
+        } else {
+            Self::Suffix(format!("@{rule}"))
+        }
+    }
+
+    fn matches(&self, email: &str) -> bool {
+        let email = email.to_ascii_lowercase();
+        match self {
+            Self::Suffix(suffix) => email.ends_with(suffix.as_str()),
+            Self::Exact(exact) => email == *exact,
+        }
+    }
+
+    /// Whether every address `other` admits is also admitted by `self`.
+    fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Suffix(outer), Self::Suffix(inner)) => inner.ends_with(outer.as_str()),
+            (Self::Suffix(_), Self::Exact(address)) => self.matches(address),
+            (Self::Exact(outer), Self::Exact(inner)) => outer == inner,
+            (Self::Exact(_), Self::Suffix(_)) => false,
+        }
     }
 }
 

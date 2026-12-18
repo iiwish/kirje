@@ -3,26 +3,37 @@
 //! Plan content is untrusted. It is never interpolated into script source:
 //! the `AppleScript` program is a fixed constant and every displayed value
 //! travels as a process argument read through `argv`.
+//!
+//! The dialog can approve only a review that shows every field affecting the
+//! remote result. When anything is truncated or omitted (an HTML body, a long
+//! body, many recipients, a long field), the dialog offers only "reject" and
+//! "review in terminal", neither of which approves.
 
 use chrono::{DateTime, Utc};
 use kirje_core::{
     MailAddress, MailError, MailErrorCode, MailOperationKind, MailboxOperationRequest,
-    OperationRecord, SendPlan,
+    OperationRecord, SendPlan, SentFilingPolicy,
 };
+use serde_json::Value;
 
+#[cfg(any(target_os = "macos", test))]
 pub const REJECT_LABEL: &str = "拒绝";
 pub const APPROVE_SEND_LABEL: &str = "批准发送";
 pub const APPROVE_OPERATION_LABEL: &str = "批准操作";
+/// Second button of an incomplete review. It never approves.
+pub const TERMINAL_REVIEW_LABEL: &str = "在终端审阅";
 
 const MAX_BODY_CHARS: usize = 1_200;
 const MAX_BODY_LINES: usize = 30;
 const MAX_FIELD_CHARS: usize = 300;
 const MAX_RECIPIENTS_SHOWN: usize = 25;
+const MAX_MESSAGE_IDS_SHOWN: usize = 10;
 const MAX_ATTACHMENTS_SHOWN: usize = 10;
 const SHA256_PREFIX_CHARS: usize = 12;
 const MAX_WAIT_SECONDS: i64 = 600;
 
 /// Fixed `AppleScript` program. It must never contain plan data.
+#[cfg(any(target_os = "macos", test))]
 const DIALOG_SCRIPT: &[&str] = &[
     "on run argv",
     "set theTitle to item 1 of argv",
@@ -41,38 +52,74 @@ const DIALOG_SCRIPT: &[&str] = &[
 pub struct ApprovalReview {
     pub title: String,
     pub message: String,
+    /// Label of the second button: the approve label for a complete review,
+    /// otherwise [`TERMINAL_REVIEW_LABEL`].
     pub approve_label: &'static str,
-    /// `false` when anything was truncated or omitted from the dialog.
+    /// `false` when anything was truncated or omitted from the dialog. An
+    /// incomplete review can never approve.
     pub complete: bool,
     pub wait_seconds: i64,
+    pub terminal_command: String,
+}
+
+/// Tracks whether every value reached the dialog in full.
+struct Completeness {
+    complete: bool,
+}
+
+impl Completeness {
+    const fn new() -> Self {
+        Self { complete: true }
+    }
+
+    fn omit(&mut self) {
+        self.complete = false;
+    }
 }
 
 /// Build the review for an immutable send plan.
+///
+/// Every request field that changes what is sent or where it is filed is
+/// shown, and anything that cannot be shown in full marks the review
+/// incomplete.
 #[must_use]
 pub fn send_review(plan: &SendPlan, now: DateTime<Utc>) -> ApprovalReview {
     let request = &plan.request;
-    let mut complete = true;
+    let mut state = Completeness::new();
     let mut lines = Vec::new();
 
     lines.push(format!(
         "发件账户：{}",
-        single_line(&request.account_id, &mut complete)
+        single_line(&request.account_id, &mut state)
     ));
     lines.push(format!(
         "收件人 To：{}",
-        recipients(&request.to, &mut complete)
+        recipients(&request.to, &mut state)
     ));
-    lines.push(format!(
-        "抄送 Cc：{}",
-        recipients(&request.cc, &mut complete)
-    ));
+    lines.push(format!("抄送 Cc：{}", recipients(&request.cc, &mut state)));
     lines.push(format!(
         "密送 Bcc：{}",
-        recipients(&request.bcc, &mut complete)
+        recipients(&request.bcc, &mut state)
     ));
     lines.push(format!(
         "主题：{}",
-        single_line(&request.subject, &mut complete)
+        single_line(&request.subject, &mut state)
+    ));
+    lines.push(format!(
+        "Message-ID：{}",
+        single_line(&plan.message_id, &mut state)
+    ));
+    lines.push(format!(
+        "回复 In-Reply-To：{}",
+        message_ids(&request.in_reply_to, &mut state)
+    ));
+    lines.push(format!(
+        "引用 References：{}",
+        message_ids(&request.references, &mut state)
+    ));
+    lines.push(format!(
+        "已发送归档：{}",
+        filing_label(request.filing_policy)
     ));
 
     if plan.attachment_summaries.is_empty() {
@@ -81,14 +128,15 @@ pub fn send_review(plan: &SendPlan, now: DateTime<Utc>) -> ApprovalReview {
         lines.push(format!("附件（{} 个）：", plan.attachment_summaries.len()));
         for summary in plan.attachment_summaries.iter().take(MAX_ATTACHMENTS_SHOWN) {
             lines.push(format!(
-                "  • {} · {} 字节 · SHA-256 {}",
-                single_line(&summary.filename, &mut complete),
+                "  • {} · {} · {} 字节 · SHA-256 {}",
+                single_line(&summary.filename, &mut state),
+                single_line(&summary.mime_type, &mut state),
                 summary.size,
                 sha_prefix(&summary.sha256),
             ));
         }
         if plan.attachment_summaries.len() > MAX_ATTACHMENTS_SHOWN {
-            complete = false;
+            state.omit();
             lines.push(format!(
                 "  …另有 {} 个附件未显示",
                 plan.attachment_summaries.len() - MAX_ATTACHMENTS_SHOWN
@@ -100,21 +148,21 @@ pub fn send_review(plan: &SendPlan, now: DateTime<Utc>) -> ApprovalReview {
     match request.text.as_deref() {
         Some(text) if !text.is_empty() => {
             lines.push("────────".to_owned());
-            lines.push(body(text, &mut complete));
+            lines.push(body(text, &mut state));
             lines.push("────────".to_owned());
         }
         _ => lines.push("（无纯文本正文）".to_owned()),
     }
     if let Some(html) = request.html.as_deref() {
-        complete = false;
+        state.omit();
         lines.push(format!(
-            "HTML 正文：有（{} 字节，弹窗中不显示）",
-            html.len()
+            "HTML 正文：有（{} 个字符，弹窗中不显示）",
+            html.chars().count()
         ));
     }
 
     lines.push(String::new());
-    lines.push(format!("计划：{}", single_line(&plan.id, &mut complete)));
+    lines.push(format!("计划：{}", single_line(&plan.id, &mut state)));
     lines.push(format!("内容摘要 SHA-256：{}", plan.content_sha256));
     lines.push(format!(
         "过期时间：{}",
@@ -124,76 +172,154 @@ pub fn send_review(plan: &SendPlan, now: DateTime<Utc>) -> ApprovalReview {
     finish(
         "Kirje 邮件发送审批",
         lines,
-        complete,
-        &format!("kirje send approve {}", plan.id),
+        state.complete,
+        format!("kirje send approve {}", plan.id),
         APPROVE_SEND_LABEL,
         Some(plan.expires_at),
         now,
     )
 }
 
+/// Parse and check a ledger record that must be a governed mailbox operation.
+///
+/// # Errors
+///
+/// Returns [`MailErrorCode::OperationKindMismatch`] for send plans, drafts,
+/// unknown kinds, and payloads whose kind or account disagree with the
+/// record, and a non-retryable [`MailErrorCode::StoreRead`] when the payload
+/// cannot be parsed. No raw payload is ever offered for approval.
+pub fn mailbox_operation_request(
+    operation: &OperationRecord,
+) -> Result<MailboxOperationRequest, MailError> {
+    let mismatch = || {
+        MailError::new(
+            MailErrorCode::OperationKindMismatch,
+            "record is not a mailbox operation; use the `send` commands for send plans",
+            false,
+        )
+    };
+    let kind = MailOperationKind::from_ledger_kind(&operation.kind).ok_or_else(mismatch)?;
+    let request: MailboxOperationRequest =
+        serde_json::from_str(&operation.payload_json).map_err(|_| {
+            MailError::new(
+                MailErrorCode::StoreRead,
+                "stored operation payload cannot be parsed; it cannot be approved",
+                false,
+            )
+        })?;
+    if request.kind != kind || request.account_id != operation.account_id {
+        return Err(mismatch());
+    }
+    Ok(request)
+}
+
 /// Build the review for an immutable mailbox operation.
-#[must_use]
-pub fn operation_review(operation: &OperationRecord, now: DateTime<Utc>) -> ApprovalReview {
-    let mut complete = true;
+///
+/// # Errors
+///
+/// See [`mailbox_operation_request`].
+pub fn operation_review(
+    operation: &OperationRecord,
+    now: DateTime<Utc>,
+) -> Result<ApprovalReview, MailError> {
+    let request = mailbox_operation_request(operation)?;
+    let mut state = Completeness::new();
     let mut lines = Vec::new();
-    if let Ok(request) = serde_json::from_str::<MailboxOperationRequest>(&operation.payload_json) {
-        lines.push(format!("操作：{}", operation_label(request.kind)));
+    lines.push(format!("操作：{}", operation_label(request.kind)));
+    lines.push(format!(
+        "账户：{}",
+        single_line(&request.account_id, &mut state)
+    ));
+    lines.push(format!(
+        "邮箱：{}",
+        single_line(&request.reference.mailbox, &mut state)
+    ));
+    lines.push(match request.reference.uid_validity {
+        Some(validity) => format!(
+            "邮件 UID：{}（UIDVALIDITY {validity}）",
+            request.reference.uid
+        ),
+        None => format!("邮件 UID：{}", request.reference.uid),
+    });
+    if let Some(value) = request.value {
+        lines.push(format!("设置为：{}", flag_label(request.kind, value)));
+    }
+    if let Some(destination) = request.destination.as_deref() {
         lines.push(format!(
-            "账户：{}",
-            single_line(&request.account_id, &mut complete)
+            "目标邮箱：{}",
+            single_line(destination, &mut state)
         ));
-        lines.push(format!(
-            "邮箱：{}",
-            single_line(&request.reference.mailbox, &mut complete)
-        ));
-        lines.push(match request.reference.uid_validity {
-            Some(validity) => format!(
-                "邮件 UID：{}（UIDVALIDITY {validity}）",
-                request.reference.uid
-            ),
-            None => format!("邮件 UID：{}", request.reference.uid),
-        });
-        if let Some(value) = request.value {
-            lines.push(format!("设置为：{}", flag_label(request.kind, value)));
-        }
-        if let Some(destination) = request.destination.as_deref() {
-            lines.push(format!(
-                "目标邮箱：{}",
-                single_line(destination, &mut complete)
-            ));
-        }
-    } else {
-        lines.push(format!(
-            "操作：{}",
-            single_line(&operation.kind, &mut complete)
-        ));
-        lines.push(format!(
-            "账户：{}",
-            single_line(&operation.account_id, &mut complete)
-        ));
-        lines.push("载荷：".to_owned());
-        lines.push(body(&operation.payload_json, &mut complete));
     }
     lines.push(String::new());
-    lines.push(format!(
-        "计划：{}",
-        single_line(&operation.id, &mut complete)
-    ));
+    lines.push(format!("计划：{}", single_line(&operation.id, &mut state)));
     lines.push(format!("载荷摘要 SHA-256：{}", operation.payload_sha256));
     lines.push(match operation.expires_at {
         Some(expires_at) => format!("过期时间：{}", expires_at.format("%Y-%m-%d %H:%M:%S UTC")),
         None => "过期时间：（未设置）".to_owned(),
     });
 
-    finish(
+    Ok(finish(
         "Kirje 邮箱操作审批",
         lines,
-        complete,
-        &format!("kirje operation approve {}", operation.id),
+        state.complete,
+        format!("kirje operation approve {}", operation.id),
         APPROVE_OPERATION_LABEL,
         operation.expires_at,
         now,
+    ))
+}
+
+/// Full terminal review of a send plan: every request field except raw
+/// attachment bytes, which are summarized by name, type, size, and digest.
+#[must_use]
+pub fn send_terminal_review(plan: &SendPlan) -> Value {
+    let request = &plan.request;
+    serde_json::json!({
+        "account_id": request.account_id,
+        "to": request.to,
+        "cc": request.cc,
+        "bcc": request.bcc,
+        "subject": request.subject,
+        "text": request.text,
+        "html": request.html,
+        "in_reply_to": request.in_reply_to,
+        "references": request.references,
+        "filing_policy": request.filing_policy,
+        "message_id": plan.message_id,
+        "attachment_summaries": plan.attachment_summaries,
+        "expires_at": plan.expires_at,
+    })
+}
+
+/// Full terminal review of a mailbox operation.
+///
+/// # Errors
+///
+/// See [`mailbox_operation_request`].
+pub fn operation_terminal_review(operation: &OperationRecord) -> Result<Value, MailError> {
+    let request = mailbox_operation_request(operation)?;
+    Ok(serde_json::json!({
+        "operation_id": operation.id,
+        "kind": operation.kind,
+        "account_id": request.account_id,
+        "reference": request.reference,
+        "value": request.value,
+        "destination": request.destination,
+        "payload_sha256": operation.payload_sha256,
+        "expires_at": operation.expires_at,
+    }))
+}
+
+/// Stable error returned after an incomplete review was shown.
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+pub fn incomplete_review_error(terminal_command: &str) -> MailError {
+    MailError::new(
+        MailErrorCode::ApprovalReviewIncomplete,
+        format!(
+            "the approval dialog cannot show the complete content and cannot approve it; review and approve in an interactive terminal with `{terminal_command}`"
+        ),
+        false,
     )
 }
 
@@ -201,32 +327,41 @@ fn finish(
     title: &str,
     mut lines: Vec<String>,
     complete: bool,
-    terminal_command: &str,
+    terminal_command: String,
     approve_label: &'static str,
     expires_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> ApprovalReview {
-    if !complete {
+    if complete {
+        lines.push(String::new());
+        lines.push("是否批准？默认按钮为「拒绝」。".to_owned());
+    } else {
         lines.insert(
             0,
-            format!("⚠ 部分内容已截断或未显示。完整内容请在终端用 `{terminal_command}` 审阅。\n"),
+            format!(
+                "⚠ 部分内容已截断或未显示，此弹窗不能批准。请在终端用 `{terminal_command}` 审阅完整内容并批准。\n"
+            ),
         );
     }
-    lines.push(String::new());
-    lines.push("是否批准？默认按钮为「拒绝」。".to_owned());
     let wait_seconds = expires_at
         .map_or(MAX_WAIT_SECONDS, |expires| (expires - now).num_seconds())
         .clamp(1, MAX_WAIT_SECONDS);
     ApprovalReview {
         title: title.to_owned(),
         message: lines.join("\n"),
-        approve_label,
+        approve_label: if complete {
+            approve_label
+        } else {
+            TERMINAL_REVIEW_LABEL
+        },
         complete,
         wait_seconds,
+        terminal_command,
     }
 }
 
 /// `osascript` arguments: fixed `-e` script lines, `--`, then data as argv.
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub fn osascript_args(review: &ApprovalReview) -> Vec<String> {
     let mut args = Vec::with_capacity(DIALOG_SCRIPT.len() * 2 + 6);
@@ -243,10 +378,13 @@ pub fn osascript_args(review: &ApprovalReview) -> Vec<String> {
     args
 }
 
-/// Only an exact approve-button reply approves.
+/// Only an exact approve-button reply to a complete review approves.
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
-pub fn approved_from_reply(success: bool, stdout: &[u8], approve_label: &str) -> bool {
-    success && String::from_utf8_lossy(stdout).trim_end_matches(['\n', '\r']) == approve_label
+pub fn approved_from_reply(success: bool, stdout: &[u8], review: &ApprovalReview) -> bool {
+    review.complete
+        && success
+        && String::from_utf8_lossy(stdout).trim_end_matches(['\n', '\r']) == review.approve_label
 }
 
 /// Stable error for platforms without a native approval dialog.
@@ -263,14 +401,16 @@ pub fn unsupported_platform_error(terminal_command: &str) -> MailError {
 
 /// Show the dialog and return whether the human approved.
 ///
+/// An incomplete review is shown for information only and then fails with
+/// [`MailErrorCode::ApprovalReviewIncomplete`] whatever button is pressed.
+///
 /// # Errors
 ///
-/// Returns [`MailErrorCode::ApprovalSurfaceUnavailable`] when no dialog can be shown.
+/// Returns [`MailErrorCode::ApprovalSurfaceUnavailable`] when no dialog can be
+/// shown, or [`MailErrorCode::ApprovalReviewIncomplete`] for an incomplete
+/// review.
 #[cfg(target_os = "macos")]
-pub fn request_dialog_approval(
-    review: &ApprovalReview,
-    _terminal_command: &str,
-) -> Result<bool, MailError> {
+pub fn request_dialog_approval(review: &ApprovalReview) -> Result<bool, MailError> {
     let output = std::process::Command::new("/usr/bin/osascript")
         .args(osascript_args(review))
         .stdin(std::process::Stdio::null())
@@ -282,10 +422,13 @@ pub fn request_dialog_approval(
                 false,
             )
         })?;
+    if !review.complete {
+        return Err(incomplete_review_error(&review.terminal_command));
+    }
     Ok(approved_from_reply(
         output.status.success(),
         &output.stdout,
-        review.approve_label,
+        review,
     ))
 }
 
@@ -295,11 +438,8 @@ pub fn request_dialog_approval(
 ///
 /// Always returns [`MailErrorCode::ApprovalSurfaceUnavailable`] on this platform.
 #[cfg(not(target_os = "macos"))]
-pub fn request_dialog_approval(
-    _review: &ApprovalReview,
-    terminal_command: &str,
-) -> Result<bool, MailError> {
-    Err(unsupported_platform_error(terminal_command))
+pub fn request_dialog_approval(review: &ApprovalReview) -> Result<bool, MailError> {
+    Err(unsupported_platform_error(&review.terminal_command))
 }
 
 fn operation_label(kind: MailOperationKind) -> &'static str {
@@ -323,7 +463,15 @@ fn flag_label(kind: MailOperationKind, value: bool) -> &'static str {
     }
 }
 
-fn recipients(addresses: &[MailAddress], complete: &mut bool) -> String {
+const fn filing_label(policy: SentFilingPolicy) -> &'static str {
+    match policy {
+        SentFilingPolicy::ServerManaged => "由邮件服务器保存（server_managed）",
+        SentFilingPolicy::ClientAppend => "由 Kirje 追加到已发送邮箱（client_append）",
+        SentFilingPolicy::None => "不保存到已发送（none）",
+    }
+}
+
+fn recipients(addresses: &[MailAddress], state: &mut Completeness) -> String {
     if addresses.is_empty() {
         return "（无）".to_owned();
     }
@@ -333,20 +481,39 @@ fn recipients(addresses: &[MailAddress], complete: &mut bool) -> String {
         .map(|address| match address.name.as_deref() {
             Some(name) if !name.trim().is_empty() => format!(
                 "{} <{}>",
-                single_line(name, complete),
-                single_line(&address.email, complete)
+                single_line(name, state),
+                single_line(&address.email, state)
             ),
-            _ => single_line(&address.email, complete),
+            _ => single_line(&address.email, state),
         })
         .collect();
     if addresses.len() > MAX_RECIPIENTS_SHOWN {
-        *complete = false;
+        state.omit();
         shown.push(format!(
             "…另有 {} 人未显示",
             addresses.len() - MAX_RECIPIENTS_SHOWN
         ));
     }
     format!("{}（共 {} 人）", shown.join(", "), addresses.len())
+}
+
+fn message_ids(ids: &[String], state: &mut Completeness) -> String {
+    if ids.is_empty() {
+        return "（无）".to_owned();
+    }
+    let mut shown: Vec<String> = ids
+        .iter()
+        .take(MAX_MESSAGE_IDS_SHOWN)
+        .map(|id| single_line(id, state))
+        .collect();
+    if ids.len() > MAX_MESSAGE_IDS_SHOWN {
+        state.omit();
+        shown.push(format!(
+            "…另有 {} 个未显示",
+            ids.len() - MAX_MESSAGE_IDS_SHOWN
+        ));
+    }
+    shown.join(" ")
 }
 
 fn sha_prefix(sha256: &str) -> String {
@@ -369,7 +536,7 @@ fn is_deceptive_format(character: char) -> bool {
 
 /// One display line: control characters become spaces so a field cannot
 /// forge additional dialog lines.
-fn single_line(value: &str, complete: &mut bool) -> String {
+fn single_line(value: &str, state: &mut Completeness) -> String {
     let cleaned: String = value
         .chars()
         .filter(|character| !is_deceptive_format(*character))
@@ -381,10 +548,16 @@ fn single_line(value: &str, complete: &mut bool) -> String {
             }
         })
         .collect();
-    truncate_chars(&cleaned, MAX_FIELD_CHARS, complete)
+    let (text, truncated) = truncate_chars(&cleaned, MAX_FIELD_CHARS);
+    if truncated {
+        state.omit();
+    }
+    text
 }
 
-fn body(value: &str, complete: &mut bool) -> String {
+/// Bounded multi-line body. The truncation notice reflects only whether this
+/// body was cut, by line count or by characters.
+fn body(value: &str, state: &mut Completeness) -> String {
     let cleaned: String = value
         .replace("\r\n", "\n")
         .chars()
@@ -396,35 +569,35 @@ fn body(value: &str, complete: &mut bool) -> String {
             character => Some(character),
         })
         .collect();
-    let mut lines: Vec<&str> = cleaned.lines().collect();
-    if lines.len() > MAX_BODY_LINES {
-        *complete = false;
-        lines.truncate(MAX_BODY_LINES);
-    }
-    let joined = lines.join("\n");
-    let mut text = truncate_chars(&joined, MAX_BODY_CHARS, complete);
-    if !*complete && (text.len() < cleaned.len()) {
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let lines_truncated = lines.len() > MAX_BODY_LINES;
+    let joined = lines
+        .into_iter()
+        .take(MAX_BODY_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (mut text, chars_truncated) = truncate_chars(&joined, MAX_BODY_CHARS);
+    if lines_truncated || chars_truncated {
+        state.omit();
         text.push_str("\n…（正文已截断）");
     }
     text
 }
 
-fn truncate_chars(value: &str, max: usize, complete: &mut bool) -> String {
+fn truncate_chars(value: &str, max: usize) -> (String, bool) {
     if value.chars().count() <= max {
-        return value.to_owned();
+        return (value.to_owned(), false);
     }
-    *complete = false;
     let mut truncated: String = value.chars().take(max).collect();
     truncated.push('…');
-    truncated
+    (truncated, true)
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone as _;
     use kirje_core::{
-        MessageReference, SendAttachment, SendRequest, SentFilingPolicy, digest_json,
-        operation_record,
+        MessageReference, SendAttachment, SendRequest, digest_json, operation_record,
     };
 
     use super::*;
@@ -464,6 +637,33 @@ mod tests {
 
     fn plan(subject: &str, text: &str) -> SendPlan {
         SendPlan::create(request(subject, text), now()).expect("plan")
+    }
+
+    fn mailbox_record(kind: &str, request: &MailboxOperationRequest) -> OperationRecord {
+        let (payload_json, payload_sha256) = digest_json(request).expect("digest");
+        operation_record(
+            "op-1".to_owned(),
+            kind,
+            "work".to_owned(),
+            payload_json,
+            payload_sha256,
+            now(),
+        )
+    }
+
+    fn move_request(destination: &str) -> MailboxOperationRequest {
+        MailboxOperationRequest {
+            account_id: "work".to_owned(),
+            kind: MailOperationKind::Move,
+            reference: MessageReference {
+                account_id: "work".to_owned(),
+                mailbox: "INBOX".to_owned(),
+                uid_validity: Some(7),
+                uid: 42,
+            },
+            value: None,
+            destination: Some(destination.to_owned()),
+        }
     }
 
     #[test]
@@ -507,7 +707,7 @@ mod tests {
             "密送 Bcc：bcc@example.org",
             "主题：季度报告",
             "第一行\n第二行",
-            "report.txt · 5 字节 · SHA-256 ",
+            "report.txt · text/plain · 5 字节 · SHA-256 ",
             plan.content_sha256.as_str(),
             plan.id.as_str(),
             "过期时间：",
@@ -522,7 +722,59 @@ mod tests {
     }
 
     #[test]
-    fn long_body_is_truncated_with_terminal_notice() {
+    fn send_review_shows_threading_message_id_and_filing_policy() {
+        let mut request = request("re", "body");
+        request.in_reply_to = vec!["<parent@example.org>".to_owned()];
+        request.references = vec![
+            "<root@example.org>".to_owned(),
+            "<parent@example.org>".to_owned(),
+        ];
+        request.filing_policy = SentFilingPolicy::None;
+        let plan = SendPlan::create(request, now()).expect("plan");
+        let review = send_review(&plan, now());
+        for expected in [
+            "回复 In-Reply-To：<parent@example.org>",
+            "引用 References：<root@example.org> <parent@example.org>",
+            "已发送归档：不保存到已发送（none）",
+            plan.message_id.as_str(),
+        ] {
+            assert!(
+                review.message.contains(expected),
+                "missing {expected}: {}",
+                review.message
+            );
+        }
+        assert!(review.complete);
+    }
+
+    #[test]
+    fn too_many_thread_ids_make_the_review_incomplete() {
+        let mut request = request("re", "body");
+        request.references = (0..=MAX_MESSAGE_IDS_SHOWN)
+            .map(|index| format!("<{index}@example.org>"))
+            .collect();
+        let plan = SendPlan::create(request, now()).expect("plan");
+        assert!(!send_review(&plan, now()).complete);
+    }
+
+    #[test]
+    fn terminal_review_covers_every_send_request_field() {
+        let plan = plan("s", "b");
+        let review = send_terminal_review(&plan);
+        let request = serde_json::to_value(&plan.request).expect("request");
+        for key in request.as_object().expect("object").keys() {
+            if key == "attachments" {
+                assert!(review.get("attachment_summaries").is_some());
+            } else {
+                assert!(review.get(key).is_some(), "terminal review omits {key}");
+            }
+        }
+        assert_eq!(review["message_id"], plan.message_id);
+        assert!(review.get("content_base64").is_none());
+    }
+
+    #[test]
+    fn long_body_is_truncated_and_cannot_be_approved_in_the_dialog() {
         let long = "邮件正文".repeat(1_000);
         let plan = plan("long", &long);
         let review = send_review(&plan, now());
@@ -534,24 +786,60 @@ mod tests {
                 .contains(&format!("kirje send approve {}", plan.id))
         );
         assert!(review.message.chars().count() < 3_000);
-        // The default button stays the reject button regardless of truncation.
         let args = osascript_args(&review);
         assert!(
             args.iter()
                 .any(|arg| arg.contains("default button rejectLabel"))
         );
         assert_eq!(args[args.len() - 3], REJECT_LABEL);
+        assert_eq!(args[args.len() - 2], TERMINAL_REVIEW_LABEL);
+        assert!(!args.iter().any(|arg| arg == APPROVE_SEND_LABEL));
+        for reply in [APPROVE_SEND_LABEL, TERMINAL_REVIEW_LABEL] {
+            assert!(!approved_from_reply(
+                true,
+                format!("{reply}\n").as_bytes(),
+                &review
+            ));
+        }
     }
 
     #[test]
-    fn html_body_marks_review_incomplete() {
+    fn html_body_makes_review_incomplete_and_unapprovable() {
         let mut request = request("html", "text");
         request.html = Some("<p>hidden</p>".to_owned());
         let plan = SendPlan::create(request, now()).expect("plan");
         let review = send_review(&plan, now());
         assert!(!review.complete);
+        assert_eq!(review.approve_label, TERMINAL_REVIEW_LABEL);
         assert!(review.message.contains("HTML 正文"));
+        assert!(review.message.contains("不能批准"));
         assert!(!review.message.contains("<p>hidden</p>"));
+    }
+
+    #[test]
+    fn long_field_makes_review_incomplete_without_a_body_notice() {
+        let mut plan = plan("placeholder", "short body");
+        plan.request.subject = "主".repeat(MAX_FIELD_CHARS + 1);
+        let review = send_review(&plan, now());
+        assert!(!review.complete);
+        assert!(
+            !review.message.contains("正文已截断"),
+            "the body itself was not truncated"
+        );
+    }
+
+    #[test]
+    fn body_at_the_character_limit_is_not_marked_truncated() {
+        // 1,200 three-byte characters exceed 1,200 bytes but not 1,200 characters.
+        let exact = "邮".repeat(MAX_BODY_CHARS);
+        let review = send_review(&plan("s", &exact), now());
+        assert!(review.complete);
+        assert!(!review.message.contains("正文已截断"));
+
+        let over = "邮".repeat(MAX_BODY_CHARS + 1);
+        let review = send_review(&plan("s", &over), now());
+        assert!(!review.complete);
+        assert!(review.message.contains("正文已截断"));
     }
 
     #[test]
@@ -567,34 +855,15 @@ mod tests {
 
     #[test]
     fn operation_review_shows_exact_target_and_digest() {
-        let request = MailboxOperationRequest {
-            account_id: "work".to_owned(),
-            kind: MailOperationKind::Move,
-            reference: MessageReference {
-                account_id: "work".to_owned(),
-                mailbox: "INBOX".to_owned(),
-                uid_validity: Some(7),
-                uid: 42,
-            },
-            value: None,
-            destination: Some(INJECTION.to_owned()),
-        };
-        let (payload_json, payload_sha256) = digest_json(&request).expect("digest");
-        let record = operation_record(
-            "op-1".to_owned(),
-            "move",
-            "work".to_owned(),
-            payload_json,
-            payload_sha256.clone(),
-            now(),
-        );
-        let review = operation_review(&record, now());
+        let request = move_request(INJECTION);
+        let record = mailbox_record("move", &request);
+        let review = operation_review(&record, now()).expect("review");
         for expected in [
             "操作：移动邮件（move）",
             "邮箱：INBOX",
             "邮件 UID：42（UIDVALIDITY 7）",
             "目标邮箱：",
-            payload_sha256.as_str(),
+            record.payload_sha256.as_str(),
             "计划：op-1",
         ] {
             assert!(review.message.contains(expected), "missing {expected}");
@@ -605,7 +874,46 @@ mod tests {
         assert!(!args[..separator].join("\n").contains("kirje-pwned"));
     }
 
+    #[test]
+    fn operation_review_refuses_a_send_plan() {
+        let plan = plan("s", "b");
+        let (payload_json, payload_sha256) = digest_json(&plan.request).expect("digest");
+        let record = operation_record(
+            plan.id.clone(),
+            "send",
+            "work".to_owned(),
+            payload_json,
+            payload_sha256,
+            now(),
+        );
+        let error = operation_review(&record, now()).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::OperationKindMismatch);
+        assert_eq!(
+            operation_terminal_review(&record).unwrap_err().code,
+            MailErrorCode::OperationKindMismatch
+        );
+    }
+
+    #[test]
+    fn operation_review_refuses_unparsable_or_mismatched_payloads() {
+        let mut record = mailbox_record("move", &move_request("Archive"));
+        record.payload_json = "{\"not\":\"an operation\"}".to_owned();
+        let error = operation_review(&record, now()).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::StoreRead);
+        assert!(!error.retryable);
+
+        let record = mailbox_record("delete", &move_request("Archive"));
+        let error = operation_review(&record, now()).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::OperationKindMismatch);
+
+        let mut record = mailbox_record("move", &move_request("Archive"));
+        record.account_id = "other".to_owned();
+        let error = operation_review(&record, now()).unwrap_err();
+        assert_eq!(error.code, MailErrorCode::OperationKindMismatch);
+    }
+
     /// Payload that executed `echo PWNED` under the removed quote-only escaping.
+    #[cfg(target_os = "macos")]
     const LEGACY_EXPLOIT: &str =
         r#"x\" & (do shell script (character id {101,99,104,111,32,80,87,78,69,68})) --"#;
 
@@ -653,26 +961,20 @@ mod tests {
 
     #[test]
     fn only_exact_approve_reply_approves() {
-        assert!(approved_from_reply(
-            true,
-            "批准发送\n".as_bytes(),
-            APPROVE_SEND_LABEL
-        ));
-        assert!(!approved_from_reply(true, b"", APPROVE_SEND_LABEL));
-        assert!(!approved_from_reply(
-            true,
-            "拒绝\n".as_bytes(),
-            APPROVE_SEND_LABEL
-        ));
+        let review = send_review(&plan("s", "b"), now());
+        assert!(review.complete);
+        assert!(approved_from_reply(true, "批准发送\n".as_bytes(), &review));
+        assert!(!approved_from_reply(true, b"", &review));
+        assert!(!approved_from_reply(true, "拒绝\n".as_bytes(), &review));
         assert!(!approved_from_reply(
             true,
             "x 批准发送\n".as_bytes(),
-            APPROVE_SEND_LABEL
+            &review
         ));
         assert!(!approved_from_reply(
             false,
             "批准发送\n".as_bytes(),
-            APPROVE_SEND_LABEL
+            &review
         ));
     }
 
@@ -688,9 +990,14 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_platform_error_is_stable() {
+    fn unsupported_platform_and_incomplete_errors_are_stable() {
         let error = unsupported_platform_error("kirje send approve p");
         assert_eq!(error.code, MailErrorCode::ApprovalSurfaceUnavailable);
+        assert!(!error.retryable);
+        assert!(error.message.contains("kirje send approve p"));
+
+        let error = incomplete_review_error("kirje send approve p");
+        assert_eq!(error.code, MailErrorCode::ApprovalReviewIncomplete);
         assert!(!error.retryable);
         assert!(error.message.contains("kirje send approve p"));
     }
@@ -699,7 +1006,7 @@ mod tests {
     #[test]
     fn non_macos_dialog_request_is_rejected() {
         let review = send_review(&plan("s", "b"), now());
-        let error = request_dialog_approval(&review, "kirje send approve p").unwrap_err();
+        let error = request_dialog_approval(&review).unwrap_err();
         assert_eq!(error.code, MailErrorCode::ApprovalSurfaceUnavailable);
     }
 }

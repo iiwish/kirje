@@ -18,17 +18,31 @@ human-presence surface: an interactive CLI TTY (`send approve`,
 `operation approve`) or, on macOS, the native approval dialog
 (`send request-approval`, `operation request-approval`). MCP cannot approve.
 
-The approval dialog shows the sending account, To, Cc, Bcc, subject, plain-text
-body, attachment names, sizes, and SHA-256 prefixes, the plan digest, and the
-expiry; operation dialogs show the operation kind, account, mailbox, UID and
-UIDVALIDITY, flag value or destination, payload digest, and expiry. The dialog
-script is a fixed constant and every displayed value is passed as a process
-argument, never as script source. Control and bidirectional-formatting
-characters are neutralized. Content too long for the dialog, and HTML bodies,
-are truncated or omitted with an explicit notice to review in the terminal. The
-default button is always reject, and the dialog closes unanswered before the
-plan expires. Other platforms return `approval_surface_unavailable` and require
-terminal approval.
+The approval dialog shows the sending account, To, Cc, Bcc, subject,
+Message-ID, In-Reply-To, References, Sent filing policy, plain-text body,
+attachment names, MIME types, sizes, and SHA-256 prefixes, the plan digest, and
+the expiry; operation dialogs show the operation kind, account, mailbox, UID and
+UIDVALIDITY, flag value or destination, payload digest, and expiry. The
+terminal review (`send approve`, `operation approve`) shows the same fields in
+full. The dialog script is a fixed constant and every displayed value is passed
+as a process argument, never as script source. Control and
+bidirectional-formatting characters are neutralized. The dialog can approve
+only content it shows completely: when an HTML body is present, or a body,
+field, recipient list, reference list, or attachment list is too long and
+gets truncated, the dialog offers only "reject" and "review in terminal",
+neither of which approves, and the command returns
+`approval_review_incomplete` with the terminal command to run. The default
+button is always reject, and the dialog gives up unanswered no later than the
+plan's expiry. A plan that is already expired or no longer `planned` is
+rejected before any dialog is shown.
+
+Approval is bound to the record kind at every step. `send` commands accept only
+send plans and `operation` commands accept only mailbox operations; the ledger
+itself refuses a cross-kind approve or claim with `operation_kind_mismatch` and
+leaves the record unchanged. An operation payload that cannot be parsed, or
+whose kind or account disagrees with its ledger record, is refused rather than
+shown as raw JSON. Other platforms return `approval_surface_unavailable` and
+require terminal approval.
 
 Credentials are stored in exactly one backend. The OS credential store (macOS
 Keychain, Windows Credential Manager, or Secret Service) is the default. A
@@ -67,8 +81,20 @@ Account policy starts read-only. Any change that grants more permission
 (enabling remote writes, permitting another operation, recipient rule, or
 mailbox, or raising or removing a limit) requires stdin and stderr to be a TTY
 and the human to type the account id; otherwise Kirje returns
-`human_presence_required`. Tightening a policy needs no confirmation. MCP
-exposes no policy tools.
+`human_presence_required`. Tightening a policy needs no confirmation. Recipient
+rules are compared with the same matching rule enforcement uses, so narrowing
+`@example.org` to `alice@example.org` is tightening. The write is conditional
+on the policy the human reviewed: if another writer changed it in the meantime,
+Kirje returns `config_concurrent_update` and nothing is written. MCP exposes no
+policy tools.
+
+`max_send_bytes` limits the estimated message size: the UTF-8 bytes of the
+subject, every recipient name and address, the In-Reply-To and References ids,
+the text and HTML bodies, attachment filenames and MIME types, plus each
+attachment's base64 content as transmitted. MIME boundaries, header names, line
+folding, and body transfer-encoding are not counted, so the final MIME message
+is somewhat larger than the estimate. It is checked when a plan is created and
+again before it is applied; exceeding it returns `resource_limit`.
 
 Kirje accepts only implicit TLS or mandatory STARTTLS for IMAP and SMTP. It
 opens mailboxes with `EXAMINE` for reads and uses bounded `BODY.PEEK[]` fetches
@@ -110,6 +136,21 @@ file identity. File contents are synchronized on every platform and the parent
 directory is synchronized on Unix. Message and
 attachment output is always marked `untrusted: true`; Kirje never executes
 attachment content.
+
+`kirje mcp install|uninstall` changes agent client configuration. Previews and
+errors show only the `command` and `args` Kirje writes and the names of other
+keys in an existing entry, never their values. An existing entry with another
+transport (for example `url`), or a Claude Code entry with fields Kirje would
+have to pass on the `claude` command line (for example a non-empty `env`), is
+refused with `client_config_unsupported_entry` for manual handling. File writes
+take an exclusive `.<file>.kirje.lock` beside the target, re-check the content
+and any symbolic-link target under that lock, write a new private
+`<file>.kirje-<UTC timestamp>.bak` backup that never overwrites an existing
+file, and create a missing file without overwriting one that appeared. Claude
+Code changes re-read `~/.claude.json` before and after each `claude mcp` step;
+a failed update restores the previous entry, and if that also fails Kirje
+returns `client_config_recovery_required` with the backup path. The `claude`
+command's own output is never forwarded.
 
 MCP tools are task-level, narrowly scoped, and annotated with read-only,
 destructive, idempotency, and open-world hints. `mailbox_sync` and draft tools

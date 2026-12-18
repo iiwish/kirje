@@ -74,3 +74,40 @@ fn stdio_handshake_is_protocol_clean_and_declares_local_write_safety() {
     assert!(names.contains(&"mail_operation_audit"));
     assert!(!names.iter().any(|name| name.contains("approve")));
 }
+
+#[test]
+fn startup_failure_keeps_stdout_empty_and_exits_non_zero() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let config = directory.path().join("accounts.toml");
+    std::fs::write(&config, "not = [valid toml").expect("config");
+    let output = Command::cargo_bin("kirje")
+        .expect("kirje binary")
+        .args([
+            "--config",
+            config.to_str().expect("config"),
+            "--index",
+            directory
+                .path()
+                .join("index.sqlite3")
+                .to_str()
+                .expect("index"),
+            "--outbox",
+            directory
+                .path()
+                .join("outbox.sqlite3")
+                .to_str()
+                .expect("outbox"),
+            "mcp",
+            "serve",
+        ])
+        .write_stdin("")
+        .output()
+        .expect("run MCP server");
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "stdout is reserved for MCP: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!output.stderr.is_empty());
+}

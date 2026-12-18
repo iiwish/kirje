@@ -25,6 +25,12 @@
 - **稳定错误码**：错误目录中的枚举编码（如 `unsupported_capability`, `send_plan_state`, `secret_missing` 等）保持语义不变，且重试元数据（`retryable: bool`）严格遵循错误类型的确定性判定。
 - **废弃周期**：任何计划废弃的接口必须至少提前一个次版本（Minor Release）进行文档公告与报警，严禁未通知即下线。
 
+### 2.1.1 1.x 增补字段与错误码（Unreleased）
+- **`send|operation request-approval` 结果**：保留 `approved`、`applied`；`applied: true` 仅表示“已尝试 apply”，不代表远程成功。新增 `apply_attempted`（与 `applied` 同义的明确字段）和 `final_status`（apply 后记录的实际状态，如 `sent`、`succeeded`、`failed`、`ambiguous`；未 apply 时为 `approved`）。判断远程结果只看 `final_status`。
+- **`mcp install|uninstall` 结果**：`results[]` 恢复 1.0 的 `status`、`command`、`args`，`--dry-run` 与默认预览返回同样结构。`command`/`args` 始终是 Kirje 将写入的条目，不是用户已有内容。`status` 取值：预览为 `dry_run`；安装为 `installed`（新建）或 `updated`（已存在，含内容已一致的情况，与 1.0 一致）；卸载为 `removed` 或 `absent`；`--client all` 未检测到的客户端为 `not_detected`。`action`、`applied`、`backup_path`、`current`、`proposed` 等新增字段保留；`backup_path` 在预览中是计划写入的备份路径，`--apply` 后是实际写入的备份路径。
+- **新增稳定错误码（均不可重试）**：`operation_kind_mismatch`（发送计划与邮箱操作的审批/执行命令混用）、`approval_review_incomplete`（弹窗无法完整展示内容，必须在终端审阅批准）、`client_config_unsupported_entry`（已有 kirje 条目使用其他传输方式或带有需人工处理的字段）、`client_config_recovery_required`（Claude Code 条目更新失败且恢复失败，需按提示人工恢复）。
+- **复用错误码**：策略在确认后被并发修改时返回 `config_concurrent_update`；超过 `max_send_bytes` 返回 `resource_limit`。
+
 ### 2.2 降级拒绝策略 (Downgrade Rejection)
 所有 SQLite 存储组件在启动时必须检查 `PRAGMA user_version`：
 - 若 `user_version > SCHEMA_VERSION`：判定数据库由更高版本的 Kirje 写入，**立即拒绝启动并报错**（`StoreMigration` 或 `UnsupportedCapability`），绝不尝试重写或降级，防止元数据破坏。
