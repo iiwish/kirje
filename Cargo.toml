@@ -2,7 +2,6 @@
 members = [
   "crates/kirje-cli",
   "crates/kirje-core",
-  "crates/kirje-credential",
   "crates/kirje-local-io",
   "crates/kirje-mcp",
   "crates/kirje-protocol",
@@ -27,13 +26,11 @@ cap-std = "4.0.3"
 chrono = { version = "0.4", default-features = false, features = ["alloc", "clock", "serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 directories = "6.0"
-ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast"] }
 fs4 = "=1.1.0"
 getrandom = "=0.4.3"
 io-imap = { version = "0.6", default-features = false, features = ["client", "rustls-ring"] }
 io-sasl = { version = "0.1", default-features = false }
 kirje-core = { path = "crates/kirje-core" }
-kirje-credential = { path = "crates/kirje-credential" }
 kirje-local-io = { path = "crates/kirje-local-io" }
 kirje-mcp = { path = "crates/kirje-mcp" }
 kirje-protocol = { path = "crates/kirje-protocol" }
@@ -52,7 +49,6 @@ secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-syn = { version = "2.0", features = ["full", "extra-traits", "visit"] }
 tempfile = "3.23"
 tokio = { version = "1.0", features = ["io-std", "macros", "rt-multi-thread"] }
 thiserror = "2.0"

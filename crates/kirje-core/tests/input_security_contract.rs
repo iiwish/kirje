@@ -1,12 +1,9 @@
-use base64::{
-    Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kirje_core::{
-    AttachmentRead, AuthorizationProof, DraftInput, LocalMessageSearch, MAX_SEND_ATTACHMENT_BYTES,
-    MAX_SEND_BODY_CHARS, MAX_SEND_RECIPIENTS, MAX_SEND_SUBJECT_CHARS, MAX_TOTAL_ATTACHMENT_BYTES,
-    MailErrorCode, MailboxOperationRequest, MailboxSyncRequest, MessageRead, MessageSearch,
-    SendRequest, parse_bounded_json,
+    AttachmentRead, DraftInput, LocalMessageSearch, MAX_SEND_ATTACHMENT_BYTES, MAX_SEND_BODY_CHARS,
+    MAX_SEND_RECIPIENTS, MAX_SEND_SUBJECT_CHARS, MAX_TOTAL_ATTACHMENT_BYTES, MailErrorCode,
+    MailboxOperationRequest, MailboxSyncRequest, MessageRead, MessageSearch, SendRequest,
+    parse_bounded_json,
 };
 
 fn send_json(subject: &str, text: &str, recipient_count: usize, attachments: &[String]) -> Vec<u8> {
@@ -119,23 +116,6 @@ fn nesting_unknown_duplicate_and_trailing_data_fail_closed() {
     let mut trailing = send_json("s", "b", 1, &[]);
     trailing.extend_from_slice(b" true");
     assert!(parse_bounded_json::<SendRequest>(&trailing).is_err());
-}
-
-#[test]
-fn authorization_proof_uses_exact_bounded_base64url() {
-    let signature = URL_SAFE_NO_PAD.encode([0x5a; 64]);
-    let proof = format!(
-        r#"{{"contract_version":"kirje.authorization-proof.v1","challenge_id":"{}","key_id":"{}","signing_payload_sha256":"{}","signature_base64url":"{signature}"}}"#,
-        "11".repeat(32),
-        "22".repeat(32),
-        "33".repeat(32),
-    );
-    assert!(parse_bounded_json::<AuthorizationProof>(proof.as_bytes()).is_ok());
-
-    let padded = proof.replace(&signature, &format!("{signature}="));
-    assert!(parse_bounded_json::<AuthorizationProof>(padded.as_bytes()).is_err());
-    let short = proof.replace(&signature, &URL_SAFE_NO_PAD.encode([0x5a; 63]));
-    assert!(parse_bounded_json::<AuthorizationProof>(short.as_bytes()).is_err());
 }
 
 #[test]

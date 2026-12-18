@@ -96,6 +96,17 @@ delivery.
 The archived desktop repository remains a source of protocol knowledge and
 sanitized tests only; its React and Tauri code is not migrated.
 
+### Owner Authorization Outside The Current Code
+
+The current code contains no owner-authorization signatures, no authority
+SQLite store, and no signed credential-cleanup lifecycle. No CLI, MCP, or
+runtime entry point used them. Approval in the CLI remains the interactive
+human-presence surface. Signed approval for the desktop companion is a separate
+implementation built on platform security hardware (Secure Enclave, TPM, or the
+platform equivalent) through OS user verification. The earlier Ed25519
+implementation, its authority store, and its tests are available from git
+history at commit `aadd0df` and earlier.
+
 ### Incremental V1 Checkpoints
 
 Kirje uses one confirmed 1.0 product contract and one program work graph.

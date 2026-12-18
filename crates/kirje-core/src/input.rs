@@ -1,9 +1,8 @@
 use serde::de::DeserializeOwned;
 
 use crate::{
-    AccountPolicy, AttachmentRead, AuthorizationProof, DraftInput, LocalMessageSearch, MailError,
-    MailErrorCode, MailboxOperationRequest, MailboxSyncRequest, MessageRead, MessageSearch,
-    SendRequest,
+    AccountPolicy, AttachmentRead, DraftInput, LocalMessageSearch, MailError, MailErrorCode,
+    MailboxOperationRequest, MailboxSyncRequest, MessageRead, MessageSearch, SendRequest,
 };
 
 #[derive(Clone, Copy)]
@@ -16,7 +15,6 @@ pub(crate) enum InputShape {
     MailboxOperation,
     AttachmentRead,
     MessageRead,
-    AuthorizationProof,
     AccountPolicy,
 }
 
@@ -98,12 +96,6 @@ bounded_input!(
     MessageRead::validate
 );
 bounded_input!(
-    AuthorizationProof,
-    AuthorizationProof,
-    crate::MAX_AUTHORIZATION_PROOF_BYTES,
-    validate_authorization_proof
-);
-bounded_input!(
     AccountPolicy,
     AccountPolicy,
     crate::MAX_OPERATION_INPUT_BYTES,
@@ -163,16 +155,6 @@ fn validate_draft_input(input: &DraftInput) -> Result<(), MailError> {
         }
     }
     Ok(())
-}
-
-fn validate_authorization_proof(proof: &AuthorizationProof) -> Result<(), MailError> {
-    if proof.contract_version != "kirje.authorization-proof.v1" {
-        return Err(MailError::stable(
-            MailErrorCode::AuthorizationMalformed,
-            "authorization proof contract version is unsupported",
-        ));
-    }
-    proof.signature_bytes().map(|_| ())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -480,7 +462,6 @@ fn enforce_string_limit(
         "mailbox" | "destination" => 4_096,
         "part_id" => 128,
         "message_id" | "in_reply_to" => crate::MAX_SEND_SUBJECT_CHARS,
-        "signature_base64url" => 86,
         "content_base64" => 4 * crate::MAX_SEND_ATTACHMENT_BYTES.div_ceil(3),
         _ => crate::MAX_REMOTE_VALUE_BYTES.max(crate::MAX_SEND_BODY_CHARS),
     };

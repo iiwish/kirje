@@ -12,7 +12,6 @@
 | **JSON 命令信封** | `contract_version: "2026-09-04.1"` | CLI 与 MCP 通用的根 JSON 信封结构（包含 `contract_version`, `ok`, `data` / `error`）。 |
 | **退出代码 (Exit Codes)** | `0`, `1`, `2` | `0`: 成功；`1`: 运行时执行失败/业务拒绝；`2`: 命令行输入无效/格式不合法。 |
 | **MCP 工具契约** | `25 个受控工具` (RMCP Server) | 包含 25 个类型安全的任务级工具，完全禁止审批工具（严防提权绕过）。 |
-| **权威存储 (Authority Store)** | `application_id = 1263096394`<br>`user_version = 1` | 严格保证单所有者非对称签名锚点与信任根。 |
 | **本地邮箱索引 (Mailbox Index)** | `user_version = 2` | 包含增量游标、软删除 Tombstones、线程图索引与分页排序。 |
 | **统一发件与操作账本 (Outbox Ledger)** | `user_version = 3` | 包含两阶段审批、幂等申领、不可变审计轨迹、`needs_attention` 与 `reconciled` 对账状态。 |
 
@@ -83,7 +82,6 @@ Kirje 运行时将操作能力与错误原因划分为 4 类明确可区分的�
 - **账户策略配置**：`~/.config/kirje/accounts.toml`
 - **本地邮箱索引**：`~/.local/share/kirje/index.sqlite3`
 - **发件与操作账本**：`~/.local/share/kirje/outbox.sqlite3`
-- **本地权威证书**：`~/.local/share/kirje/authority.sqlite3`
 
 ### 5.2 安全备份步骤
 由于 Kirje 数据库采用 WAL 模式运行，执行冷备份或热备份必须保证文件完整性：
@@ -98,7 +96,6 @@ cp -p ~/.config/kirje/accounts.toml ~/kirje-backup-$(date +%Y%m%d)/
 # 3. 对 SQLite 执行一致性导出 (使用 sqlite3 vacuum into 或安全复制 wal)
 sqlite3 ~/.local/share/kirje/index.sqlite3 "VACUUM INTO '~/kirje-backup-$(date +%Y%m%d)/index.sqlite3';"
 sqlite3 ~/.local/share/kirje/outbox.sqlite3 "VACUUM INTO '~/kirje-backup-$(date +%Y%m%d)/outbox.sqlite3';"
-sqlite3 ~/.local/share/kirje/authority.sqlite3 "VACUUM INTO '~/kirje-backup-$(date +%Y%m%d)/authority.sqlite3';"
 
 # 4. 强制备份文件的严格权限 (0600)
 chmod 0600 ~/kirje-backup-$(date +%Y%m%d)/*
@@ -111,7 +108,6 @@ chmod 0600 ~/kirje-backup-$(date +%Y%m%d)/*
    ```bash
    sqlite3 ~/.local/share/kirje/index.sqlite3 "PRAGMA integrity_check;"
    sqlite3 ~/.local/share/kirje/outbox.sqlite3 "PRAGMA integrity_check;"
-   sqlite3 ~/.local/share/kirje/authority.sqlite3 "PRAGMA integrity_check;"
    ```
 3. 运行诊断工具验证运行时就绪状态：
    ```bash
