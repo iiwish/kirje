@@ -1456,13 +1456,13 @@ fn set_private_permissions(
     Ok(())
 }
 
-/// Exclusive lock file beside a configuration, removed when dropped.
+/// Exclusive advisory lock on a private lock file beside a configuration.
 ///
-/// It is created with `create_new`, so two Kirje writers cannot both hold
-/// it. A lock left behind by a crashed process is reported, never removed
-/// automatically.
+/// The OS releases the lock when the holder exits, so a crashed Kirje
+/// process never leaves a stale lock. The lock file itself stays in place;
+/// removing it after unlocking would let two writers lock different files.
 struct ConfigLock {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
 impl ConfigLock {
@@ -1471,30 +1471,27 @@ impl ConfigLock {
         name.push(target.file_name().unwrap_or_default());
         name.push(LOCK_SUFFIX);
         let path = target.with_file_name(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
         {
-            Ok(_) => Ok(Self { path }),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(MailError::stable(
-                    MailErrorCode::ClientConfigConflict,
-                    format!(
-                        "another Kirje process is changing {}; rerun when it finishes, or delete {} if no Kirje process is running",
-                        target.display(),
-                        path.display()
-                    ),
-                ))
-            }
-            Err(_) => Err(write_error(target, "lock")),
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-    }
-}
-
-impl Drop for ConfigLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let file = options
+            .open(&path)
+            .map_err(|_| write_error(target, "lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(MailError::stable(
+                MailErrorCode::ClientConfigConflict,
+                format!(
+                    "another Kirje process is changing {}; rerun when it finishes",
+                    target.display()
+                ),
+            )),
+            Err(std::fs::TryLockError::Error(_)) => Err(write_error(target, "lock")),
+        }
     }
 }
 
@@ -1732,6 +1729,8 @@ mod tests {
         let mut names: Vec<String> = std::fs::read_dir(directory)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            // The private advisory lock file stays beside the config by design.
+            .filter(|name| !name.ends_with(LOCK_SUFFIX))
             .collect();
         names.sort();
         names
@@ -2329,12 +2328,17 @@ mod tests {
 
         write_atomically(&path, &path, Some(b"{}"), b"{\"new\": 1}", None).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"new\": 1}");
-        assert!(
-            !entries(home.path())
-                .iter()
-                .any(|name| name.ends_with(LOCK_SUFFIX)),
-            "the lock is released"
-        );
+    }
+
+    #[test]
+    fn a_lock_file_left_by_an_exited_process_does_not_block_writers() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("mcp.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::write(home.path().join(format!(".mcp.json{LOCK_SUFFIX}")), "").unwrap();
+
+        write_atomically(&path, &path, Some(b"{}"), b"{\"new\": 1}", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"new\": 1}");
     }
 
     #[test]

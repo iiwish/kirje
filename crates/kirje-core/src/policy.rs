@@ -5,6 +5,12 @@ use crate::{
     MailError, MailErrorCode, MailOperationKind, MailboxOperationRequest, SendRequest, digest_json,
 };
 
+/// Default `max_send_bytes`: the base64-encoded maximum attachment total
+/// (`MAX_TOTAL_ATTACHMENT_BYTES`, about 10.7 MiB) plus room for bodies and
+/// headers, so a default policy never rejects a request the input limits
+/// accept.
+pub const DEFAULT_MAX_SEND_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountPolicy {
@@ -46,7 +52,7 @@ impl AccountPolicy {
             recipient_allowlist: Vec::new(),
             mailbox_allowlist: Vec::new(),
             max_recipients_per_send: Some(50),
-            max_send_bytes: Some(10 * 1024 * 1024),
+            max_send_bytes: Some(DEFAULT_MAX_SEND_BYTES),
         }
     }
 
@@ -66,7 +72,7 @@ impl AccountPolicy {
             recipient_allowlist: Vec::new(),
             mailbox_allowlist: Vec::new(),
             max_recipients_per_send: Some(50),
-            max_send_bytes: Some(10 * 1024 * 1024),
+            max_send_bytes: Some(DEFAULT_MAX_SEND_BYTES),
         }
     }
 

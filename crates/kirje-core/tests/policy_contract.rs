@@ -209,3 +209,9 @@ fn max_send_bytes_is_enforced_on_the_estimated_message_size() {
     // Multi-byte text counts UTF-8 bytes, not characters.
     assert!(send_request("邮件", None).estimated_message_bytes() >= 6);
 }
+
+#[test]
+fn default_send_limit_covers_the_largest_accepted_attachment_total() {
+    let encoded_attachments = (kirje_core::MAX_TOTAL_ATTACHMENT_BYTES as u64).div_ceil(3) * 4;
+    assert!(kirje_core::DEFAULT_MAX_SEND_BYTES > encoded_attachments + 1024 * 1024);
+}
