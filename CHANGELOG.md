@@ -33,11 +33,13 @@ completed.
 - Widening an account policy requires an interactive terminal and typed
   account confirmation.
 - `kirje mcp install` preserves JSONC comments and TOML formatting (including
-  comments on updated values), writes atomically under an exclusive lock file
+  comments on updated values), writes atomically under an OS advisory lock that is released when the process
+  exits,
   with a new timestamped `<file>.kirje-<UTC timestamp>.bak` backup that is
   shown in the preview and never overwritten, and refuses unparseable files.
 - `max_send_bytes` is now enforced at plan and apply time against a documented
-  estimate of the message size.
+  estimate of the message size. The default for new policies is 16 MiB, which
+  covers the 8 MiB attachment total after base64 encoding.
 - Narrowing a recipient rule within its domain (for example `@example.org` to
   `alice@example.org`) is no longer treated as widening.
 - Release builds use LTO with a single codegen unit.
