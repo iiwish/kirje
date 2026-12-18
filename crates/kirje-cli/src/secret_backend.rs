@@ -177,7 +177,10 @@ mod tests {
         confirm_target_changes(&terminal, CredentialBackend::Keychain, &changes)
             .expect("confirmed");
         let shown = terminal.shown.borrow().join("\n");
-        assert!(shown.contains("Overwritten with the migrated value: work"), "{shown}");
+        assert!(
+            shown.contains("Overwritten with the migrated value: work"),
+            "{shown}"
+        );
         assert!(shown.contains("Deleted (no credential in the current backend): home"));
         assert!(shown.contains("same account id"));
     }

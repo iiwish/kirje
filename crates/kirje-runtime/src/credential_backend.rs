@@ -1298,7 +1298,9 @@ mod tests {
         let file = FileSecretStore::new(credentials);
         file.set("work", &secret("original")).expect("work");
 
-        service.migrate(CredentialBackend::Keychain, accept).unwrap_err();
+        service
+            .migrate(CredentialBackend::Keychain, accept)
+            .unwrap_err();
         assert_eq!(file.get("work").expect("kept").expose_secret(), "changed");
         assert!(keychain.values.lock().expect("lock").is_empty());
         assert_eq!(
@@ -1395,7 +1397,11 @@ mod tests {
         let keychain = MemoryKeychain::default();
         seed_keychain(
             &keychain,
-            &[("home", "stale-home"), ("work", "work-old"), ("same", "same")],
+            &[
+                ("home", "stale-home"),
+                ("work", "work-old"),
+                ("same", "same"),
+            ],
         );
         let fixture = fixture_with(keychain);
         let file = FileSecretStore::new(credentials_file(&fixture));

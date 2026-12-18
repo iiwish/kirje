@@ -1475,10 +1475,7 @@ fn write_backup(path: &Path, bytes: &[u8], preferred: Option<&Path>) -> Result<P
 /// The `(timestamp, attempt)` order key of a Kirje backup of `path`, or
 /// `None` for any other file.
 fn backup_order(path: &Path, candidate: &Path) -> Option<(String, u32)> {
-    let prefix = format!(
-        "{}{BACKUP_MARKER}",
-        path.file_name()?.to_string_lossy()
-    );
+    let prefix = format!("{}{BACKUP_MARKER}", path.file_name()?.to_string_lossy());
     let name = candidate.file_name()?.to_str()?;
     let rest = name.strip_prefix(&prefix)?.strip_suffix(BACKUP_EXTENSION)?;
     let (stamp, attempt) = match rest.split_once('-') {
@@ -2395,7 +2392,9 @@ mod tests {
         assert!(!kept.contains(&old[2]) && !old[2].exists());
         assert!(old[3].exists());
         assert!(unrelated.exists(), "non-backup files are never pruned");
-        let newest = kept.iter().find(|backup| !old.contains(backup) && **backup != numbered);
+        let newest = kept
+            .iter()
+            .find(|backup| !old.contains(backup) && **backup != numbered);
         assert!(newest.is_some(), "the new backup is kept: {kept:?}");
     }
 

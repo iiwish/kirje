@@ -786,15 +786,12 @@ fn handle_secret(cli: &Cli, command: &SecretCommand) -> Result<Value, MailError>
         SecretCommand::Migrate { to } => {
             let to = CredentialBackend::from(*to);
             secret_backend::confirm_backend_migration(&terminal::SystemTerminal, to)?;
-            json_value(
-                CredentialBackendService::local(config_path(cli)?).migrate(to, |preflight| {
-                    secret_backend::confirm_target_changes(
-                        &terminal::SystemTerminal,
-                        to,
-                        preflight,
-                    )
-                })?,
-            )
+            json_value(CredentialBackendService::local(config_path(cli)?).migrate(
+                to,
+                |preflight| {
+                    secret_backend::confirm_target_changes(&terminal::SystemTerminal, to, preflight)
+                },
+            )?)
         }
     }
 }

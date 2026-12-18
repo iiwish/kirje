@@ -502,10 +502,7 @@ fn isolated_credential_fixture() -> (tempfile::TempDir, Vec<String>) {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    fixture_with_account(
-        &format!("kirje-test-{}-{nanos}", std::process::id()),
-        false,
-    )
+    fixture_with_account(&format!("kirje-test-{}-{nanos}", std::process::id()), false)
 }
 
 fn fixture_with_account(account_id: &str, file_backend: bool) -> (tempfile::TempDir, Vec<String>) {
